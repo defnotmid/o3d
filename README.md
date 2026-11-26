@@ -5,7 +5,7 @@
 3D for Odin in three.js's vocabulary, for rendering video frames: every
 frame is described from scratch (a camera, lights, geometry with materials),
 so a frame is a pure function of whatever drives it. Drawn on the GPU
-through SDL_GPU (Vulkan, Metal), with a software renderer that draws the
+through SDL_GPU (Vulkan, Metal, Direct3D 12), with a software renderer that draws the
 same pixels on the CPU and is the reference the GPU is tested against.
 
 The mascot, Oxa, is drawn by `tools/mascot/oxa.py`: `assets/logo.svg`
@@ -142,7 +142,10 @@ What is known about three.js carries over:
   an instanced draw's instance colour, linear as three.js's, white without
   one, and 0-based index)
   and attributes (`position`, `normal`, `uv`), compiled by [oksl](https://github.com/defnotmid/oksl) on both
-  renderers. Fragment shaders sample textures as three.js's do: `uniform
+  renderers (set `Shaders.formats` to `sdlgpu.shader_formats(&gpu)` before
+  the first shader the GPU draws; left empty, shaders compile for the
+  software renderer only). `gl_VertexID` counts from the geometry's first
+  vertex on both, as three.js's does. Fragment shaders sample textures as three.js's do: `uniform
   sampler2D`s bound to `Material.shader_maps` by channel (`shader_map`
   finds a sampler's by name, once), `texture` / `texture2D` at the level
   its derivatives pick (the full mip chain, repeating), `textureLod`,
@@ -908,8 +911,9 @@ needs), where its shapes would draw garbage.
   XY plane (the quad grows along x and y); a ShaderMaterial draws the bare
   quad.
 - **Shaders:** all are GLSL compiled at load by oksl, which is plain Odin
-  in the binary (no external toolchain), to SPIR-V and MSL and to programs
-  its CPU interpreter runs, so both renderers run the same program. o3d's
+  in the binary (no external toolchain), to the GPU device's format
+  (SPIR-V for Vulkan, MSL for Metal, DXBC for Direct3D 12; `Shader_Formats`)
+  and to programs its CPU interpreter runs, so both renderers run the same program. o3d's
   own (`shaders/o3d.vert`, `o3d.frag`, `o3d_depth.frag`, `post.frag` and
   the fullscreen passes) are compiled per variant (`Programs`,
   `program_get`): one per `Program_Key` (the material's flags, uv sets and
@@ -969,8 +973,8 @@ For onimite:
    (unbevelled first; a bevelled cap is an offset outline). Opaque caps
    draw by sample, which equals the mesh, so this waits on a need.
 
-Metal: checked on an Apple Silicon Mac (macOS 27), last with the move to
-oksl: `tools/gpu_check` passes all 49 cases (the parity cases, external
+Metal: checked on an Apple Silicon Mac (macOS 27), last with the shader
+formats for Direct3D 12: `tools/gpu_check` passes all 50 cases (the parity cases, external
 textures, prepared jobs, depth and depth image), and onimite's notarized
 macOS release draws its 3D examples on Metal as on the CPU.
 

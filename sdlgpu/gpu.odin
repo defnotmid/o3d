@@ -1,7 +1,7 @@
-// SDL_GPU renderer for o3d: Vulkan on Linux and Windows, Metal on macOS.
-// It draws the same scene as the software renderer with the same programs
-// (o3d.Programs: shaders/*.vert and *.frag compiled by oksl at load, as
-// SPIR-V or MSL), into light (half floats, 4x MSAA, blended there),
+// SDL_GPU renderer for o3d: Vulkan on Linux and Windows, Metal on macOS,
+// Direct3D 12 on Windows. It draws the same scene as the software renderer
+// with the same programs (o3d.Programs: shaders/*.vert and *.frag compiled
+// by oksl at load, as SPIR-V, MSL or DXBC), into light (half floats, 4x MSAA, blended there),
 // resolved, then tone mapped and encoded into the caller's texture
 // (shaders/post.frag's passes).
 //
@@ -12,6 +12,7 @@
 package o3d_sdlgpu
 
 import "base:runtime"
+import "core:fmt"
 import "core:math"
 import "core:slice"
 import "core:sync"
@@ -141,6 +142,9 @@ GPU :: struct {
 	// shaders and pipelines (`program_pipeline`), made when a frame first
 	// draws with them.
 	programs:                 o3d.Programs,
+	// The device's shader format, the one o3d's programs compile to
+	// (`shader_formats`).
+	format:                   o3d.Shader_Format,
 	program_pipelines:        [dynamic]Program_Pipelines,
 	bg_pipeline:              ^sdl.GPUGraphicsPipeline,
 	// The passes after the frame's light (o3d.POST_PASSES: its output, bloom,
@@ -249,16 +253,26 @@ init :: proc(g: ^GPU, device: ^sdl.GPUDevice = nil, retired: ^Retired = nil) -> 
 				return .Device
 			}
 		}
-		g.device = sdl.CreateGPUDevice({.SPIRV, .MSL}, false, nil)
+		g.device = sdl.CreateGPUDevice({.SPIRV, .MSL, .DXBC}, false, nil)
 		if g.device == nil {
 			return .Device
 		}
 		g.owns_device = true
 	}
-	// o3d's shaders are oksl's, compiled at run time to SPIR-V or MSL.
-	if sdl.GetGPUShaderFormats(g.device) & {.SPIRV, .MSL} == {} {
+	// o3d's shaders are oksl's, compiled at run time to the first of SPIR-V,
+	// MSL and DXBC the device takes.
+	formats := sdl.GetGPUShaderFormats(g.device)
+	switch {
+	case .SPIRV in formats:
+		g.format = .SPIRV
+	case .MSL in formats:
+		g.format = .MSL
+	case .DXBC in formats:
+		g.format = .DXBC
+	case:
 		return .Device
 	}
+	g.programs.formats = {g.format}
 	for pass in o3d.Pass {
 		x := o3d.pass_get(&g.programs, pass)
 		if x == nil {
@@ -564,7 +578,6 @@ custom_pipeline :: proc(g: ^GPU, shaders: ^o3d.Shaders, id: o3d.Shader_Id, side:
 	c := &g.custom[id - 1]
 	if !c.made {
 		c.made = true
-		formats := sdl.GetGPUShaderFormats(g.device)
 		for stage in o3d.Shader_Stage {
 			m := o3d.shader_module(sh, stage)
 			info := sdl.GPUShaderCreateInfo {
@@ -572,14 +585,7 @@ custom_pipeline :: proc(g: ^GPU, shaders: ^o3d.Shaders, id: o3d.Shader_Id, side:
 				num_uniform_buffers = 1 if m.block_size > 0 else 0,
 				num_samplers        = u32(m.num_samplers),
 			}
-			if .SPIRV in formats {
-				code := slice.to_bytes(m.spirv)
-				info.code, info.code_size = raw_data(code), len(code)
-				info.entrypoint, info.format = oksl.SPIRV_ENTRY, {.SPIRV}
-			} else {
-				info.code, info.code_size = raw_data(m.msl), len(m.msl)
-				info.entrypoint, info.format = oksl.MSL_ENTRY, {.MSL}
-			}
+			shader_code(g, m, &info)
 			made := sdl.CreateGPUShader(g.device, info)
 			if stage == .Vertex {
 				c.vert = made
@@ -627,20 +633,12 @@ custom_depth_pipeline :: proc(g: ^GPU, shaders: ^o3d.Shaders, id: o3d.Shader_Id,
 	}
 	if !c.depth_made {
 		c.depth_made = true
-		formats := sdl.GetGPUShaderFormats(g.device)
 		for m, stage in ([2]^oksl.Module{sh.depth.vertex, sh.depth.fragment}) {
 			info := sdl.GPUShaderCreateInfo {
 				stage               = .VERTEX if stage == 0 else .FRAGMENT,
 				num_uniform_buffers = 1 if m.block_size > 0 else 0,
 			}
-			if .SPIRV in formats {
-				code := slice.to_bytes(m.spirv)
-				info.code, info.code_size = raw_data(code), len(code)
-				info.entrypoint, info.format = oksl.SPIRV_ENTRY, {.SPIRV}
-			} else {
-				info.code, info.code_size = raw_data(m.msl), len(m.msl)
-				info.entrypoint, info.format = oksl.MSL_ENTRY, {.MSL}
-			}
+			shader_code(g, m, &info)
 			made := sdl.CreateGPUShader(g.device, info)
 			if stage == 0 {
 				c.depth_vert = made
@@ -747,7 +745,35 @@ ATTRIBUTE_FORMATS := [o3d.Program_Attribute]sdl.GPUVertexElementFormat {
 	.Weights  = .FLOAT4,
 }
 
-// An oksl stage's SDL shader: its SPIR-V, else its MSL.
+// The shader formats this device's draws need: set `o3d.Shaders.formats` to
+// them before adding a ShaderMaterial's shader the GPU draws.
+shader_formats :: proc "contextless" (g: ^GPU) -> o3d.Shader_Formats {
+	return {g.format}
+}
+
+// An oksl stage's code in the device's format, into `info`. A stage
+// compiled without it (Shaders.formats not the device's) leaves the code
+// empty, and SDL makes no shader of it.
+@(private)
+shader_code :: proc(g: ^GPU, m: ^oksl.Module, info: ^sdl.GPUShaderCreateInfo) {
+	switch g.format {
+	case .SPIRV:
+		code := slice.to_bytes(m.spirv)
+		info.code, info.code_size = raw_data(code), len(code)
+		info.entrypoint, info.format = oksl.SPIRV_ENTRY, {.SPIRV}
+	case .MSL:
+		info.code, info.code_size = raw_data(m.msl), len(m.msl)
+		info.entrypoint, info.format = oksl.MSL_ENTRY, {.MSL}
+	case .DXBC:
+		info.code, info.code_size = raw_data(m.dxbc), len(m.dxbc)
+		info.entrypoint, info.format = oksl.DXBC_ENTRY, {.DXBC}
+	}
+	if info.code_size == 0 {
+		fmt.eprintfln("o3d: a shader has no %v code; set Shaders.formats to sdlgpu.shader_formats", g.format)
+	}
+}
+
+// An oksl stage's SDL shader, in the device's format.
 @(private)
 module_shader :: proc(g: ^GPU, m: ^oksl.Module, stage: sdl.GPUShaderStage) -> ^sdl.GPUShader {
 	info := sdl.GPUShaderCreateInfo {
@@ -756,14 +782,7 @@ module_shader :: proc(g: ^GPU, m: ^oksl.Module, stage: sdl.GPUShaderStage) -> ^s
 		num_storage_buffers = u32(len(m.storage_buffers)),
 		num_uniform_buffers = u32(m.num_uniform_buffers),
 	}
-	if .SPIRV in sdl.GetGPUShaderFormats(g.device) {
-		code := slice.to_bytes(m.spirv)
-		info.code, info.code_size = raw_data(code), len(code)
-		info.entrypoint, info.format = oksl.SPIRV_ENTRY, {.SPIRV}
-	} else {
-		info.code, info.code_size = raw_data(m.msl), len(m.msl)
-		info.entrypoint, info.format = oksl.MSL_ENTRY, {.MSL}
-	}
+	shader_code(g, m, &info)
 	return sdl.CreateGPUShader(g.device, info)
 }
 

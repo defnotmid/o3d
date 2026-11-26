@@ -380,8 +380,28 @@ void main() {
 }
 `
 
+// The GPU code oksl compiles a shader to, beside the program the software
+// renderer runs: SPIR-V for Vulkan, MSL for Metal, DXBC for Direct3D 12.
+Shader_Format :: enum u8 {
+	SPIRV,
+	MSL,
+	DXBC,
+}
+Shader_Formats :: bit_set[Shader_Format; u8]
+
+// oksl's options for `formats`, `extra` beside.
+shader_options :: proc "contextless" (formats: Shader_Formats, extra := oksl.Options{}) -> oksl.Options {
+	o := extra
+	o.no_spirv, o.no_msl, o.dxbc = .SPIRV not_in formats, .MSL not_in formats, .DXBC in formats
+	return o
+}
+
 Shaders :: struct {
 	generation: Generation, // of these contents, for the GPU's pipelines
+	// The GPU code each shader is compiled to: the GPU renderer's
+	// (sdlgpu.shader_formats), none when only the software renderer draws.
+	// Set before the first shader.
+	formats: Shader_Formats,
 	list: [dynamic]Shader,
 	keys: map[string]Shader_Id,
 }
@@ -417,7 +437,7 @@ shader :: proc(s: ^Shaders, vertex, fragment: string, glsl3 := false) -> (id: Sh
 		return found, s.list[found - 1].errors
 	}
 	generation_take(&s.generation)
-	append(&s.list, make_shader(vertex, fragment, glsl3))
+	append(&s.list, make_shader(vertex, fragment, glsl3, s.formats))
 	id = Shader_Id(len(s.list))
 	s.keys[strings.clone(key)] = id
 	return id, s.list[id - 1].errors
@@ -468,14 +488,14 @@ shader_module :: proc "contextless" (sh: ^Shader, stage: Shader_Stage) -> ^oksl.
 }
 
 @(private = "file")
-make_shader :: proc(vertex, fragment: string, glsl3: bool) -> (sh: Shader) {
+make_shader :: proc(vertex, fragment: string, glsl3: bool, formats: Shader_Formats) -> (sh: Shader) {
 	functions: bit_set[Prelude_Function]
 	for f in Prelude_Function {
 		if strings.contains(fragment, PRELUDE_FUNCTIONS[f].name) {
 			functions += {f}
 		}
 	}
-	p, errors, ok := oksl.compile_pipeline({vertex = vertex, fragment = fragment, vertex_prelude = prelude(.Vertex, glsl3, {}), fragment_prelude = prelude(.Fragment, glsl3, functions)})
+	p, errors, ok := oksl.compile_pipeline({vertex = vertex, fragment = fragment, vertex_prelude = prelude(.Vertex, glsl3, {}), fragment_prelude = prelude(.Fragment, glsl3, functions)}, shader_options(formats))
 	sh.pipeline = p
 	fail :: proc(sh: ^Shader, e: Shader_Error) {
 		sh.errors = make([]Shader_Error, 1)
@@ -530,7 +550,7 @@ make_shader :: proc(vertex, fragment: string, glsl3: bool) -> (sh: Shader) {
 	// The depth pass's: what compiled above compiles here too, with the tap.
 	taps := []oksl.Tap{{position = "o3dOpenedPosition", attributes = {{"position", "o3dOpenPosition"}, {"normal", "o3dOpenNormal"}}}}
 	vertex_prelude := strings.concatenate({prelude(.Vertex, glsl3, {}), DEPTH_VERTEX_PRELUDE}, context.temp_allocator)
-	d, depth_errors, depth_ok := oksl.compile_pipeline({vertex = vertex, fragment = DEPTH_FRAGMENT, vertex_prelude = vertex_prelude}, {taps = taps})
+	d, depth_errors, depth_ok := oksl.compile_pipeline({vertex = vertex, fragment = DEPTH_FRAGMENT, vertex_prelude = vertex_prelude}, shader_options(formats, {taps = taps}))
 	sh.depth = d
 	if !depth_ok {
 		sh.errors = make([]Shader_Error, len(depth_errors))

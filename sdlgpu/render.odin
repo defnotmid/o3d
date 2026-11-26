@@ -1059,19 +1059,16 @@ draw_list :: proc(g: ^GPU, job: ^Job, pass: ^sdl.GPURenderPass, cmd: ^sdl.GPUCom
 					sdl.PushGPUFragmentUniformData(cmd, 0, &blocks.bytes[at], size)
 				}
 			}
-			if custom_first := job.custom_skinned_first[di]; custom_first >= 0 && job.custom_skinned.buffer != nil {
-				if bound_vb != job.custom_skinned.buffer {
-					sdl.BindGPUVertexBuffers(pass, 0, &sdl.GPUBufferBinding{buffer = job.custom_skinned.buffer}, 1)
-					bound_vb = job.custom_skinned.buffer
-				}
-				sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, custom_first, 0)
-			} else {
-				if bound_vb != vbuf {
-					sdl.BindGPUVertexBuffers(pass, 0, &sdl.GPUBufferBinding{buffer = vbuf}, 1)
-					bound_vb = vbuf
-				}
-				sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, i32(geo.first_vertex), 0)
+			// The geometry's vertices from its first (or its posed copy's), so
+			// gl_VertexID counts from 0 as in the software renderer; Direct3D
+			// 12's SV_VertexID leaves out a draw's base vertex.
+			vb := sdl.GPUBufferBinding{buffer = vbuf, offset = geo.first_vertex * size_of(o3d.Vertex)}
+			if f := job.custom_skinned_first[di]; f >= 0 && job.custom_skinned.buffer != nil {
+				vb = {buffer = job.custom_skinned.buffer, offset = u32(f) * size_of(o3d.Vertex)}
 			}
+			sdl.BindGPUVertexBuffers(pass, 0, &vb, 1)
+			bound_vb = nil
+			sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, 0, 0)
 			continue
 		}
 		// o3d's own: the draw's variant, its maps, buffers and blocks.

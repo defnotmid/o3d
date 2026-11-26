@@ -854,7 +854,7 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 			row := VERTEX_ATTRIBUTES[a]
 			attrs[loc] = {rawptr(uintptr(&src_verts[0]) + row.offset), size_of(Vertex), .Float2 if row.components == 2 else .Float3}
 		}
-		oksl.run_vertex(&sh.pipeline.vertex.program, block(job.blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm)
+		oksl.run_vertex(&sh.pipeline.vertex.program, block(job.blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm, {first_vertex = int(lo)})
 	}
 	side := shadow_side(d.material.side) if job.depth_only && !job.own_side else d.material.side
 	values := raw_data(w.values) // nil with no floats (the shadow map): never read
@@ -922,7 +922,7 @@ depth_vertices :: proc(job: ^Frame_Job, w: ^Worker, sh: ^Shader, di: int, src: [
 			attrs[loc] = {rawptr(uintptr(&then[0]) + row.offset), size_of(Vertex), .Float3}
 		}
 	}
-	oksl.run_vertex(&sh.depth.vertex.program, block(job.depth_blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm)
+	oksl.run_vertex(&sh.depth.vertex.program, block(job.depth_blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm, {first_vertex = int(lo)})
 }
 
 // A draw's uniform block for a stage (nil: none).

@@ -83,6 +83,7 @@ PARITY_CASES := [?]Parity_Case {
 	{"bloom_clear", 240, 180, build_bloom_clear},
 	{"bloom_motion_focus", 271, 171, build_bloom_motion_focus},
 	{"two_sided", 240, 180, build_two_sided},
+	{"vertex_id", 240, 180, build_vertex_id},
 }
 
 // Two-sided surfaces, lit on the side the eye sees: planes from behind (smooth,
@@ -125,7 +126,7 @@ parity_assets_destroy :: proc(a: ^Parity_Assets) {
 // frames (premultiplied RGBA8, the caller deletes them); `err` when the
 // case could not be built or drawn.
 parity_check :: proc(g: ^GPU, c: Parity_Case) -> (psnr: f64, gpu_px, cpu_px: []u8, err: string) {
-	a: Parity_Assets
+	a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 	defer parity_assets_destroy(&a)
 	if e := c.build(&a); e != "" {
 		return 0, nil, nil, fmt.tprintf("%s: %s", c.name, e)
@@ -408,6 +409,43 @@ build_custom :: proc(a: ^Parity_Assets) -> string {
 	m.flags, m.side = {.Transparent}, .Double
 	m.uniforms = o3d.scene_uniforms(&a.scene, {"uAlpha", {0.55}})
 	append(&a.scene.draws, o3d.Draw{o3d.plane(&a.geos, 1.2, 1.0), o3d.compose({-0.3, 0.9, 1.9}, {0, 2.6, 0}), m})
+	return ""
+}
+
+VERTEX_ID_VERT :: `varying vec3 vColor;
+void main() {
+  float id = float(gl_VertexID);
+  vColor = vec3(fract(id * 0.618), fract(id * 0.137), fract(id * 0.371));
+  vec3 p = position + normal * 0.08 * fract(id * 0.293);
+  gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(p, 1.0);
+}`
+
+VERTEX_ID_FRAG :: `varying vec3 vColor;
+void main() {
+  gl_FragColor = vec4(vColor, 1.0);
+}`
+
+// A ShaderMaterial reading gl_VertexID, counted from the geometry's first
+// vertex by both renderers (and by Direct3D 12, whose SV_VertexID leaves out
+// a draw's base vertex): spheres coloured and dented by it, after other
+// geometry in the shared vertex buffer, under motion blur so the depth
+// pass's draw counts the same.
+@(private = "file")
+build_vertex_id :: proc(a: ^Parity_Assets) -> string {
+	test_scene(&a.scene, &a.geos)
+	id, errors := o3d.shader(&a.shaders, VERTEX_ID_VERT, VERTEX_ID_FRAG)
+	if len(errors) > 0 {
+		return o3d.format_shader_errors(errors, context.temp_allocator)
+	}
+	o3d.box(&a.geos, 0.6, 0.6, 0.6)
+	o3d.torus(&a.geos, 0.35, 0.12, 16, 40)
+	m := o3d.MATERIAL_DEFAULT
+	m.shader = id
+	append(&a.scene.draws, o3d.Draw{o3d.sphere(&a.geos, 1.1, 24, 12), o3d.compose({-0.5, 0.7, 0.9}), m})
+	append(&a.scene.draws, o3d.Draw{o3d.sphere(&a.geos, 0.8, 18, 10), o3d.compose({1.2, 1.0, -0.2}), m})
+	c := &a.scene.camera
+	c.shutter, c.max_blur = 1.0 / 30, 0.08
+	c.opened = o3d.Camera_Pose{position = c.position + {0.2, 0, 0}, target = c.target + {0.2, 0, 0}, fov = c.fov, height = c.height}
 	return ""
 }
 
@@ -1816,7 +1854,7 @@ depth_image_check :: proc(g: ^GPU) -> (err: string) {
 				c = pc
 			}
 		}
-		a: Parity_Assets
+		a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 		defer parity_assets_destroy(&a)
 		if e := c.build(&a); e != "" {
 			return fmt.tprintf("depth image: %s: %s", name, e)
@@ -1866,7 +1904,7 @@ depth_image_check :: proc(g: ^GPU) -> (err: string) {
 			return fmt.tprintf("depth image: %s: %d of %d texels differ", name, differ, w * h)
 		}
 	}
-	a: Parity_Assets
+	a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 	defer parity_assets_destroy(&a)
 	build_standard(&a)
 	img := depth_image_target(g, 16, 16)
@@ -1899,7 +1937,7 @@ external_check :: proc(g: ^GPU) -> (err: string) {
 			px[i], px[i + 1], px[i + 2], px[i + 3] = u8(x * 16), u8(y * 16), u8(255 - (x ~ y) * 16), 255
 		}
 	}
-	a: Parity_Assets
+	a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 	defer parity_assets_destroy(&a)
 	a.scene.camera = {position = {0, 0, 2.2}, target = {0, 0, 0}, fov = 45, near = 0.1, far = 10}
 	append(&a.scene.lights, o3d.Light{kind = .Directional, color = {1, 1, 1}, intensity = 2.5, position = {1, 2, 3}})
@@ -2030,7 +2068,7 @@ jobs_check :: proc(g: ^GPU) -> (err: string) {
 	N :: len(NAMES)
 	cases: [N]Parity_Case
 	scenes: [N]o3d.Scene
-	a: Parity_Assets
+	a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 	defer parity_assets_destroy(&a)
 	defer for &scene in scenes {
 		o3d.scene_destroy(&scene)
@@ -2153,7 +2191,7 @@ depth_check :: proc(g: ^GPU) -> (err: string) {
 				c = pc
 			}
 		}
-		a: Parity_Assets
+		a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 		defer parity_assets_destroy(&a)
 		if e := c.build(&a); e != "" {
 			return fmt.tprintf("depth: %s: %s", name, e)

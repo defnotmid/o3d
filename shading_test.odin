@@ -82,7 +82,7 @@ test_program_variants :: proc(t: ^testing.T) {
 // does (a masked material's cutoff, the mirror's plane).
 @(test)
 test_opaque_variant_never_discards :: proc(t: ^testing.T) {
-	p: Programs
+	p := Programs{formats = {.MSL}}
 	defer programs_destroy(&p)
 	flags := Shading_Flags{.Color_Map, .Alpha_Mask}
 	main := program_get(&p, {flags = flags, entry = .Main})

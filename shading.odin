@@ -284,6 +284,9 @@ Program :: struct {
 // A renderer's variants, compiled the first time a draw needs one, and
 // its fullscreen passes' programs (`pass_get`).
 Programs :: struct {
+	// The GPU code each program is compiled to (Shaders.formats): the GPU
+	// renderer's one, none for the software renderer's.
+	formats: Shader_Formats,
 	list:   [dynamic]Program,
 	keys:   map[Program_Key]i32,
 	passes: [Pass]Pass_Program,
@@ -355,7 +358,7 @@ program_get :: proc(p: ^Programs, key: Program_Key) -> i32 {
 	if found, ok := p.keys[key]; ok {
 		return found if p.list[found].pipeline != nil else -1
 	}
-	x := program_compile(key)
+	x := program_compile(key, p.formats)
 	if x.pipeline == nil {
 		fmt.eprintfln("o3d: shader variant %v failed:\n%s", key, x.errors)
 	}
@@ -366,12 +369,12 @@ program_get :: proc(p: ^Programs, key: Program_Key) -> i32 {
 }
 
 @(private = "file")
-program_compile :: proc(key: Program_Key) -> (x: Program) {
+program_compile :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Program) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	x.key = key
 	vp, fp := vertex_prelude(key), fragment_prelude(key)
 	fragment := DEPTH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_GLSL
-	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp})
+	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats))
 	if !ok {
 		x.errors = strings.clone(oksl.format_errors(errors, context.temp_allocator))
 		oksl.destroy_pipeline(p)
@@ -934,7 +937,7 @@ pass_get :: proc(p: ^Programs, pass: Pass) -> ^Pass_Program {
 			fmt.sbprintf(&b, "#define PASS_%s 1\n", strings.to_upper(reflect.enum_string(pass), context.temp_allocator))
 		}
 		write_uniforms(&b, {block})
-		pl, errors, ok := oksl.compile_pipeline({vertex = FULLSCREEN_GLSL, fragment = source, vertex_prelude = O3D_COMMON, fragment_prelude = strings.to_string(b)})
+		pl, errors, ok := oksl.compile_pipeline({vertex = FULLSCREEN_GLSL, fragment = source, vertex_prelude = O3D_COMMON, fragment_prelude = strings.to_string(b)}, shader_options(p.formats))
 		bad := strings.builder_make(context.temp_allocator)
 		if ok {
 			x.block = block_fields(pl.fragment, {block, nil}, &bad)

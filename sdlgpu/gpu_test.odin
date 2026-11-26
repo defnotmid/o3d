@@ -334,7 +334,7 @@ test_retired_takes_a_gpus_memory :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(&g)
-	a: Parity_Assets
+	a := Parity_Assets{shaders = {formats = shader_formats(&g)}}
 	defer parity_assets_destroy(&a)
 	test_scene(&a.scene, &a.geos)
 	out := target(&g, 320, 240)
