@@ -31,19 +31,19 @@ Shader_Stage :: enum u8 {
 }
 
 // The uniforms three.js declares for a ShaderMaterial, filled per draw;
-// `fragment` ones are declared in both stages.
+// `fragment` ones are declared in both stages. Its instance's (modelMatrix,
+// modelViewMatrix, normalMatrix, instanceColor and instanceId) come from
+// the frame's instance rows instead (INSTANCE_PRELUDE).
 Builtin :: enum u8 {
-	Model_Matrix,
-	Model_View_Matrix,
 	Projection_Matrix,
 	View_Matrix,
-	Normal_Matrix, // of the model-view matrix, as three.js's
 	Camera_Position,
 	Is_Orthographic,
-	// An instanced draw's instance: its colour (linear, as three.js's;
-	// white without one) and 0-based index.
-	Instance_Color,
-	Instance_Id,
+	// The draw's first row in the frame's Instance_Rows, and 1 in the
+	// depth pass's tap toward the shutter's opening (the instances' models
+	// then), else 0.
+	Instance_Base,
+	Opened,
 	// `shadowAt`'s: the first shadow-casting light's view-projection, its
 	// map's size, bias, normal bias and 1 (0: no light casts), and where
 	// its light comes from (`Shadow.from`).
@@ -63,15 +63,12 @@ BUILTINS := [Builtin]struct {
 	// Declared only for these functions (none: always).
 	functions:  bit_set[Prelude_Function],
 } {
-	.Model_Matrix      = {"modelMatrix", "mat4", false, {}},
-	.Model_View_Matrix = {"modelViewMatrix", "mat4", false, {}},
 	.Projection_Matrix = {"projectionMatrix", "mat4", false, {}},
 	.View_Matrix       = {"viewMatrix", "mat4", true, {}},
-	.Normal_Matrix     = {"normalMatrix", "mat3", false, {}},
 	.Camera_Position   = {"cameraPosition", "vec3", true, {}},
 	.Is_Orthographic   = {"isOrthographic", "bool", true, {}},
-	.Instance_Color    = {"instanceColor", "vec3", true, {}},
-	.Instance_Id       = {"instanceId", "float", true, {}},
+	.Instance_Base     = {"o3dInstanceBase", "uint", false, {}},
+	.Opened            = {"o3dOpened", "float", false, {}},
 	.Shadow_Matrix     = {"o3dShadowMatrix", "mat4", true, {.Shadow_At}},
 	.Shadow_Params     = {"o3dShadowParams", "vec4", true, {.Shadow_At}},
 	.Shadow_From       = {"o3dShadowFrom", "vec4", true, {.Shadow_At}},
@@ -238,6 +235,13 @@ Corner_Floats :: struct {
 	from:  [MAX_VARYING_FLOATS]u8,
 	flat:  bit_set[0 ..< MAX_VARYING_FLOATS],
 	count: int,
+	// The kept floats by kind (their indices in `from`): interpolated, and
+	// flat (the first corner's), for a pixel's to sweep each without a
+	// test.
+	smooth:       [MAX_VARYING_FLOATS]u8,
+	flats:        [MAX_VARYING_FLOATS]u8,
+	smooth_count: int,
+	flat_count:   int,
 }
 
 // A pipeline's corner floats: its fragment stage's inputs (oksl lists the
@@ -247,6 +251,11 @@ corner_floats :: proc "contextless" (p: ^oksl.Pipeline) -> (c: Corner_Floats) {
 		for k in 0 ..< type_floats(in_.type) * max(int(in_.type.array), 1) {
 			if in_.flat {
 				c.flat += {c.count}
+				c.flats[c.flat_count] = u8(c.count)
+				c.flat_count += 1
+			} else {
+				c.smooth[c.smooth_count] = u8(c.count)
+				c.smooth_count += 1
 			}
 			c.from[c.count] = u8(in_.offset + k)
 			c.count += 1
@@ -346,6 +355,59 @@ Shader :: struct {
 	depth_twins:      [2]i32,
 	depth_frame:      [2]i32,
 }
+
+// The vertex stage's instance, after the built-ins and attributes: its
+// row (o3d.Instance_Row, as o3d.vert reads it) and three.js's names for
+// it. The shader's main runs inside o3d's, which first passes the
+// instance's colour and index on to the fragment stage (when it reads
+// them: INSTANCE_FRAGMENT). A view matrix is rigid (a camera's, or a
+// mirror's), so the model-view's normal matrix is the view's turn times
+// the model's normal matrix.
+@(private = "file")
+INSTANCE_PRELUDE :: `struct O3dInstanceRow {
+	vec4 m0;
+	vec4 m1;
+	vec4 m2;
+	vec4 m3;
+	vec4 n0;
+	vec4 n1;
+	vec4 n2;
+	vec4 o0;
+	vec4 o1;
+	vec4 o2;
+	vec4 o3;
+	vec4 tint;
+	vec4 emissive;
+};
+layout(std430) readonly buffer Instance_Rows {
+	O3dInstanceRow rows[];
+} o3dInstanceRows;
+O3dInstanceRow o3dRow() {
+	return o3dInstanceRows.rows[o3dInstanceBase + uint(gl_InstanceID)];
+}
+mat4 o3dModel() {
+	O3dInstanceRow r = o3dRow();
+	return o3dOpened > 0.5 ? mat4(r.o0, r.o1, r.o2, r.o3) : mat4(r.m0, r.m1, r.m2, r.m3);
+}
+mat3 o3dNormalMatrix() {
+	O3dInstanceRow r = o3dRow();
+	return mat3(r.n0.xyz, r.n1.xyz, r.n2.xyz);
+}
+#define modelMatrix o3dModel()
+#define modelViewMatrix (viewMatrix * o3dModel())
+#define normalMatrix (mat3(viewMatrix) * o3dNormalMatrix())
+#define instanceColor (o3dRow().tint.rgb)
+#define instanceId (o3dRow().tint.w)
+`
+
+// The fragment stage's instance colour and index, from the vertex stage's
+// main.
+@(private = "file")
+INSTANCE_FRAGMENT :: `flat in vec3 o3dInstanceColor;
+flat in float o3dInstanceId;
+#define instanceColor o3dInstanceColor
+#define instanceId o3dInstanceId
+`
 
 // The depth pass's vertex prelude after the shader's (DEPTH_FRAGMENT's
 // input, and the twins the tap reads), and its fragment: the depth, and
@@ -495,7 +557,8 @@ make_shader :: proc(vertex, fragment: string, glsl3: bool, formats: Shader_Forma
 			functions += {f}
 		}
 	}
-	p, errors, ok := oksl.compile_pipeline({vertex = vertex, fragment = fragment, vertex_prelude = prelude(.Vertex, glsl3, {}), fragment_prelude = prelude(.Fragment, glsl3, functions)}, shader_options(formats))
+	instance := strings.contains(fragment, "instanceColor") || strings.contains(fragment, "instanceId")
+	p, errors, ok := oksl.compile_pipeline({vertex = vertex, fragment = fragment, vertex_prelude = prelude(.Vertex, glsl3, {}, instance), fragment_prelude = prelude(.Fragment, glsl3, functions, instance)}, shader_options(formats))
 	sh.pipeline = p
 	fail :: proc(sh: ^Shader, e: Shader_Error) {
 		sh.errors = make([]Shader_Error, 1)
@@ -549,7 +612,7 @@ make_shader :: proc(vertex, fragment: string, glsl3: bool, formats: Shader_Forma
 	sh.corners = corner_floats(p)
 	// The depth pass's: what compiled above compiles here too, with the tap.
 	taps := []oksl.Tap{{position = "o3dOpenedPosition", attributes = {{"position", "o3dOpenPosition"}, {"normal", "o3dOpenNormal"}}}}
-	vertex_prelude := strings.concatenate({prelude(.Vertex, glsl3, {}), DEPTH_VERTEX_PRELUDE}, context.temp_allocator)
+	vertex_prelude := strings.concatenate({prelude(.Vertex, glsl3, {}, false), DEPTH_VERTEX_PRELUDE}, context.temp_allocator)
 	d, depth_errors, depth_ok := oksl.compile_pipeline({vertex = vertex, fragment = DEPTH_FRAGMENT, vertex_prelude = vertex_prelude}, shader_options(formats, {taps = taps}))
 	sh.depth = d
 	if !depth_ok {
@@ -587,9 +650,10 @@ make_shader :: proc(vertex, fragment: string, glsl3: bool, formats: Shader_Forma
 }
 
 // three.js's prefix for a ShaderMaterial stage, with the functions the
-// shader calls.
+// shader calls; `instance`: its fragment stage reads its instance's colour
+// or index.
 @(private = "file")
-prelude :: proc(stage: Shader_Stage, glsl3: bool, functions: bit_set[Prelude_Function]) -> string {
+prelude :: proc(stage: Shader_Stage, glsl3: bool, functions: bit_set[Prelude_Function], instance: bool) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "precision highp float;\nprecision highp int;\n")
 	if stage == .Vertex {
@@ -620,6 +684,17 @@ prelude :: proc(stage: Shader_Stage, glsl3: bool, functions: bit_set[Prelude_Fun
 		for row in VERTEX_ATTRIBUTES {
 			fmt.sbprintf(&b, "in %s %s;\n", row.type, row.name)
 		}
+		strings.write_string(&b, INSTANCE_PRELUDE)
+		if instance {
+			strings.write_string(&b, "flat out vec3 o3dInstanceColor;\nflat out float o3dInstanceId;\n")
+		}
+		strings.write_string(&b, "void o3dMain();\nvoid main() {\n")
+		if instance {
+			strings.write_string(&b, "\tO3dInstanceRow r = o3dRow();\n\to3dInstanceColor = r.tint.rgb;\n\to3dInstanceId = r.tint.w;\n")
+		}
+		strings.write_string(&b, "\to3dMain();\n}\n#define main o3dMain\n")
+	} else if instance {
+		strings.write_string(&b, INSTANCE_FRAGMENT)
 	}
 	return strings.to_string(b)
 }
@@ -647,21 +722,21 @@ shader_blocks_destroy :: proc(b: ^Shader_Blocks) {
 
 // Fills every custom draw's blocks: the built-ins its stages read (the
 // first of the frame's `shadows` for `shadowAt`), then the material's
-// uniforms by name. `eye` (the camera's position when nil) is
+// uniforms by name. `rows` are the draws' instance rows
+// (Expanded_Draws.draw_rows). `eye` (the camera's position when nil) is
 // cameraPosition: the mirror's pass draws through its image.
-shader_blocks :: proc(scene: ^Scene, shaders: ^Shaders, view, proj: Mat4, shadows: []Shadow, out: ^Shader_Blocks, eye: Maybe(Vec3) = nil) {
+shader_blocks :: proc(scene: ^Scene, shaders: ^Shaders, rows: []Instance_Range, view, proj: Mat4, shadows: []Shadow, out: ^Shader_Blocks, eye: Maybe(Vec3) = nil) {
 	n := len(scene.draws)
 	clear(&out.bytes)
 	table_grow_non_zero(&out.at, n)
 	materials := scene_materials(scene)
-	models := scene.draws.model[:n]
 	for m, i in materials {
 		out.at[i] = {.Vertex = -1, .Fragment = -1}
 		sh := shader_get(shaders, m.shader)
 		if sh == nil {
 			continue
 		}
-		values := builtin_values(scene, i, models[i], view, proj, eye.? or_else scene.camera.position, shadows)
+		values := builtin_values(scene, rows[i].first, view, proj, eye.? or_else scene.camera.position, shadows)
 		for stage in Shader_Stage {
 			mod := shader_module(sh, stage)
 			if mod.block_size == 0 {
@@ -677,16 +752,15 @@ shader_blocks :: proc(scene: ^Scene, shaders: ^Shaders, view, proj: Mat4, shadow
 }
 
 // The frame's depth pass's blocks (Shader.depth's): the vertex stage's
-// environment now, then at the shutter's opening (the draw's model and the
-// camera then, each as now when it has none, and the uniforms given then
-// over the ones now), and the fragment's frame (`width x height` through
-// the scene's camera).
-depth_blocks :: proc(scene: ^Scene, shaders: ^Shaders, view, proj, opened_view, opened_proj: Mat4, width, height: int, shadows: []Shadow, out: ^Shader_Blocks) {
+// environment now, then at the shutter's opening (the instances' models
+// and the camera then, each as now when it has none, and the uniforms
+// given then over the ones now), and the fragment's frame (`width x
+// height` through the scene's camera).
+depth_blocks :: proc(scene: ^Scene, shaders: ^Shaders, rows: []Instance_Range, view, proj, opened_view, opened_proj: Mat4, width, height: int, shadows: []Shadow, out: ^Shader_Blocks) {
 	n := len(scene.draws)
 	clear(&out.bytes)
 	table_grow_non_zero(&out.at, n)
 	materials := scene_materials(scene)
-	models := scene.draws.model[:n]
 	c := scene.camera
 	opened_eye := (opened_camera(c) or_else c).position
 	near := c.near if c.near > 0 else 0.1
@@ -703,11 +777,11 @@ depth_blocks :: proc(scene: ^Scene, shaders: ^Shaders, view, proj, opened_view, 
 			table_grow(&out.bytes, at + vm.block_size)
 			out.at[i][.Vertex] = i32(at)
 			block := out.bytes[at:]
-			now := builtin_values(scene, i, models[i], view, proj, c.position, shadows)
+			now := builtin_values(scene, rows[i].first, view, proj, c.position, shadows)
 			write_builtins(block, sh.depth_builtins, &now)
 			write_uniforms(scene, vm, block, m.uniforms)
-			model := scene_draw_opened(scene, i)
-			then := builtin_values(scene, i, model if model != {} else models[i], opened_view, opened_proj, opened_eye, shadows)
+			then := builtin_values(scene, rows[i].first, opened_view, opened_proj, opened_eye, shadows)
+			then.opened = 1
 			for tap in 1 ..= vm.taps {
 				env := block[tap * vm.block_stride:]
 				write_builtins(env, sh.depth_builtins, &then)
@@ -735,28 +809,26 @@ depth_blocks :: proc(scene: ^Scene, shaders: ^Shaders, view, proj, opened_view, 
 // What a draw's built-ins hold through a camera.
 @(private = "file")
 Builtin_Values :: struct {
-	model, view, proj: Mat4,
+	view, proj:        Mat4,
 	eye:               Vec3,
 	ortho:             bool,
-	color:             Vec3,
-	instance:          f32,
+	instance_base:     u32,
+	opened:            f32,
 	shadow:            Maybe(Shadow),
 	fog_color:         Vec3,
 	fog_params:        [4]f32,
 }
 
 @(private = "file")
-builtin_values :: proc(scene: ^Scene, i: int, model, view, proj: Mat4, eye: Vec3, shadows: []Shadow) -> Builtin_Values {
+builtin_values :: proc(scene: ^Scene, instance_base: u32, view, proj: Mat4, eye: Vec3, shadows: []Shadow) -> Builtin_Values {
 	fog_near, fog_far, fog_density := fog_terms(scene.fog)
 	return {
-		model      = model,
-		view       = view,
-		proj       = proj,
-		eye        = eye,
-		ortho      = scene.camera.orthographic,
-		color      = linear(scene.draws[i].material.color),
-		instance   = f32(scene.draw_instance_ids[i] if i < len(scene.draw_instance_ids) else 0),
-		shadow     = shadows[0] if len(shadows) > 0 else nil,
+		view          = view,
+		proj          = proj,
+		eye           = eye,
+		ortho         = scene.camera.orthographic,
+		instance_base = instance_base,
+		shadow        = shadows[0] if len(shadows) > 0 else nil,
 		fog_color  = linear(scene.fog.color),
 		fog_params = {f32(scene.fog.kind), fog_near, fog_far, fog_density},
 	}
@@ -771,28 +843,18 @@ write_builtins :: proc(block: []u8, offsets: [Builtin]i32, v: ^Builtin_Values) {
 		}
 		dst := block[offset:]
 		switch b {
-		case .Model_Matrix:
-			put(dst, v.model)
-		case .Model_View_Matrix:
-			put(dst, v.view * v.model)
 		case .Projection_Matrix:
 			put(dst, v.proj)
 		case .View_Matrix:
 			put(dst, v.view)
-		case .Normal_Matrix:
-			// std140: three columns of a vec4 each.
-			nm := normal_matrix(v.view * v.model)
-			for c in 0 ..< 3 {
-				put(dst[c * 16:], [4]f32{nm[0, c], nm[1, c], nm[2, c], 0})
-			}
 		case .Camera_Position:
 			put(dst, v.eye)
 		case .Is_Orthographic:
 			put(dst, u32(1 if v.ortho else 0))
-		case .Instance_Color:
-			put(dst, v.color)
-		case .Instance_Id:
-			put(dst, v.instance)
+		case .Instance_Base:
+			put(dst, v.instance_base)
+		case .Opened:
+			put(dst, v.opened)
 		case .Shadow_Matrix:
 			sh, ok := v.shadow.?
 			put(dst, sh.view_proj if ok else Mat4{})

@@ -385,26 +385,6 @@ Map_Projection :: enum u8 {
 	World,
 }
 
-// Where triplanar mapping reads a draw's positions and normals: its
-// object's frame (`Map_Projection.Object`), or the world's (identity).
-Projection_Frame :: struct {
-	to_local:        Mat4, // world positions to the projection's
-	normal_to_local: Mat3,
-	normal_to_world: Mat3,
-}
-
-PROJECTION_FRAME_WORLD :: Projection_Frame{linalg.MATRIX4F32_IDENTITY, linalg.MATRIX3F32_IDENTITY, linalg.MATRIX3F32_IDENTITY}
-
-// A draw's projection frame (both renderers).
-projection_frame :: proc "contextless" (projection: Map_Projection, model: Mat4) -> Projection_Frame {
-	if projection != .Object {
-		return PROJECTION_FRAME_WORLD
-	}
-	inv := linalg.inverse(model)
-	m3 := Mat3(model)
-	return {to_local = inv, normal_to_local = linalg.transpose(m3), normal_to_world = linalg.transpose(Mat3(inv))}
-}
-
 // A ShaderMaterial uniform, three.js's `uniforms: { name: { value } }`: its
 // float components (vectors; matrices column by column; arrays element by
 // element; ints and bools converted). The name is borrowed until the frame
@@ -524,9 +504,6 @@ Scene :: struct {
 	// A ShaderMaterial's uniforms at the opening, for its vertex stage
 	// (`scene_uniforms`'; none: as now).
 	draw_opened_uniforms:  [dynamic]Uniform_Range,
-	// Which instance each draw is (0-based), filled by expand_draws; a draw
-	// past its end is instance 0.
-	draw_instance_ids:     [dynamic]i32,
 	morph_weights:         [dynamic]f32,
 	// Instanced draws' instances: draw i's are instances[draw_instances[i].first:][:draw_instances[i].count].
 	draw_instances:        [dynamic]Instance_Range,
@@ -565,7 +542,6 @@ scene_clear :: proc(s: ^Scene) {
 	clear(&s.draw_opened_joints)
 	clear(&s.draw_opened_morphs)
 	clear(&s.draw_opened_uniforms)
-	clear(&s.draw_instance_ids)
 	clear(&s.morph_weights)
 	clear(&s.draw_instances)
 	clear(&s.instances)
@@ -1009,7 +985,6 @@ scene_destroy :: proc(s: ^Scene) {
 	delete(s.draw_opened_joints)
 	delete(s.draw_opened_morphs)
 	delete(s.draw_opened_uniforms)
-	delete(s.draw_instance_ids)
 	delete(s.morph_weights)
 	delete(s.draw_instances)
 	delete(s.instances)
@@ -1020,14 +995,55 @@ scene_destroy :: proc(s: ^Scene) {
 	s^ = {}
 }
 
-// Per-frame expanded draws and camera-facing quad geometries for instanced
-// draws, LineSegments, and Points, shared by the software renderer and
-// o3d/sdlgpu (zero warm-frame allocations).
+// One instance of a draw as the vertex stages read it (o3d.vert's and a
+// ShaderMaterial's `Instance_Rows`, std430): its model, normal matrix and
+// model at the shutter's opening by their columns (a buffer element holds
+// no matrices), the linear colour the material's is multiplied by (white:
+// none; w the instance's index, three.js's instanceId) and the linear
+// emissive, times the material's intensity, in place of the material's
+// when w is 1. A draw without instances is one row of its own model.
+Instance_Row :: struct {
+	model:    [4]Vec4,
+	normal:   [3]Vec4,
+	opened:   [4]Vec4,
+	tint:     Vec4,
+	emissive: Vec4,
+}
+#assert(size_of(Instance_Row) == 208)
+
+// A draw's bounds in the world over its instances (`centre`, `radius`;
+// radius < 0: nothing to draw) and its geometry's sphere about its origin
+// before an instance's model scales it (`local`).
+Draw_Bound :: struct {
+	centre: Vec3,
+	radius: f32,
+	local:  f32,
+}
+
+// Per-frame expanded draws and camera-facing quad geometries for
+// outlines, LineSegments, Points and exact shapes, and every draw's
+// instance rows and bounds, shared by the software renderer and o3d/sdlgpu
+// (zero warm-frame allocations).
 Expanded_Draws :: struct {
 	scene:       Scene,
 	geos:        [dynamic]Geometry,
 	vertices:    [dynamic]Vertex,
 	indices:     [dynamic]u32,
+	// Each drawn draw's instances (`expand_draws`' scene's, by draw): its
+	// range of `rows`, and its bounds.
+	rows:        [dynamic]Instance_Row,
+	row_count:   int, // the rows filled (`rows` may hold more)
+	draw_rows:   [dynamic]Instance_Range,
+	bounds:      [dynamic]Draw_Bound,
+	// Whether a draw's instances carry colours or emissives of their own.
+	tinted:      [dynamic]bool,
+	// An expanded draw's own row's index (instanceId): the instance an
+	// exact shape's, a line's or a point's draw was expanded from; -1: an
+	// outline's instances, not tinted.
+	row_ids:     [dynamic]i32,
+	// Scratch: a blended draw's instances by depth.
+	row_keys:    [dynamic]u64,
+	row_sorted:  [dynamic]Instance_Row,
 	posed_verts: [dynamic]Vertex,
 	// The drawn particle quads' rows, one a quad.
 	sprite_rows: [dynamic]Sprite_Row,
@@ -1065,6 +1081,13 @@ expanded_draws_destroy :: proc(e: ^Expanded_Draws) {
 	delete(e.posed_verts)
 	delete(e.sprite_rows)
 	delete(e.sprite_keys)
+	delete(e.rows)
+	delete(e.draw_rows)
+	delete(e.bounds)
+	delete(e.tinted)
+	delete(e.row_ids)
+	delete(e.row_keys)
+	delete(e.row_sorted)
 	e^ = {}
 }
 
@@ -1227,18 +1250,21 @@ effective_draw_mode :: #force_inline proc "contextless" (m: Material, geo: Geome
 	return m.mode if m.mode != .Triangles else geo.mode
 }
 
-// Expands instanced draws into individual draws, inverted-hull outlines
-// (`outline_width > 0`) into back-face extruded shells, `.Lines` / `.Points`
-// draws into camera-facing quad triangles, and `.Curves` draws' quads grown
-// by half a pixel for the view (`dilate_curve_quads`) in `exp`, returning
-// `scene` unchanged when no draw uses instancing, outlines, lines, points
-// or curves.
+// Expands inverted-hull outlines (`outline_width > 0`) into back-face
+// extruded shells, `.Lines` / `.Points` draws into camera-facing quad
+// triangles, and `.Curves` draws' quads grown by half a pixel for the view
+// (`dilate_curve_quads`) in `exp`, each instance of these its own draw,
+// returning `scene` unchanged when no draw uses outlines, lines, points or
+// curves; then every drawn draw's instance rows and bounds
+// (`Expanded_Draws.rows`, `instance_rows`). An instanced mesh stays one
+// draw of its instances.
 expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, view, proj: Mat4, width, height: int) -> ^Scene {
 	clear(&exp.geos)
 	clear(&exp.vertices)
 	clear(&exp.indices)
 	clear(&exp.sprite_rows)
-	need_expand := len(scene.instances) > 0 || len(scene.path_geos) > 0
+	clear(&exp.row_ids)
+	need_expand := len(scene.path_geos) > 0
 	if !need_expand {
 		for i in 0 ..< len(scene.draws) {
 			d := &scene.draws[i]
@@ -1251,6 +1277,7 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 		}
 	}
 	if !need_expand {
+		instance_rows(exp, scene, geos, view)
 		return scene
 	}
 	out := &exp.scene
@@ -1273,6 +1300,8 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 	append(&out.uniform_floats, ..scene.uniform_floats[:])
 	append(&out.joints, ..scene.joints[:])
 	append(&out.morph_weights, ..scene.morph_weights[:])
+	// The instances as they are: an instanced mesh's draw keeps its ranges.
+	append(&out.instances, ..scene.instances[:])
 
 	view_proj := proj * view
 	view_rows := Row_Mat4(view)
@@ -1328,6 +1357,7 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 				mat := instance_material(d.material, base_lin, inst)
 				mat.mode = .Curves
 				opened_set(out, len(out.draws), instance_opened(d.model, d_opened, opened_insts, k, inst.transform if len(insts) > 0 else 1))
+				row_id_set(exp, len(out.draws), i32(k))
 				append(&out.draws, Draw{geometry = DYNAMIC_GEO_BIT + Geometry_Id(len(exp.geos) - 1), model = M, material = mat})
 			}
 			continue
@@ -1413,26 +1443,29 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 					append(&out.draws, Draw{geometry = outline_geo_id, model = d.model, material = outline_mat})
 				}
 			} else {
-				base_lin := linear(d.material.color)
-				for inst, k in insts {
-					idraw := d
-					idraw.model = d.model * inst.transform
-					idraw.material = instance_material(d.material, base_lin, inst)
-					ei := len(out.draws)
-					append(&out.draws, idraw)
-					table_grow(&out.draw_instance_ids, ei + 1)
-					out.draw_instance_ids[ei] = i32(k)
-					scene_set_draw_joints(out, ei, j_range)
-					scene_set_draw_morphs(out, ei, m_range)
-					scene_set_draw_opened_joints(out, ei, oj_range)
-					scene_set_draw_opened_morphs(out, ei, om_range)
-					scene_set_draw_opened_uniforms(out, ei, ou_range)
-					opened := instance_opened(d.model, d_opened, opened_insts, k, inst.transform)
-					opened_set(out, ei, opened)
-					if outline_geo_id != 0 {
-						opened_set(out, len(out.draws), opened)
-						append(&out.draws, Draw{geometry = outline_geo_id, model = idraw.model, material = outline_mat})
+				// One draw of its instances, as their rows place them; its
+				// outline too, its instances not tinted.
+				ei := len(out.draws)
+				append(&out.draws, d)
+				scene_set_draw_instances(out, ei, scene.draw_instances[di])
+				if opened_insts != nil {
+					scene_set_draw_opened_instances(out, ei, scene.draw_opened_instances[di])
+				}
+				scene_set_draw_joints(out, ei, j_range)
+				scene_set_draw_morphs(out, ei, m_range)
+				scene_set_draw_opened_joints(out, ei, oj_range)
+				scene_set_draw_opened_morphs(out, ei, om_range)
+				scene_set_draw_opened_uniforms(out, ei, ou_range)
+				opened_set(out, ei, d_opened)
+				if outline_geo_id != 0 {
+					oi := len(out.draws)
+					opened_set(out, oi, d_opened)
+					append(&out.draws, Draw{geometry = outline_geo_id, model = d.model, material = outline_mat})
+					scene_set_draw_instances(out, oi, scene.draw_instances[di])
+					if opened_insts != nil {
+						scene_set_draw_opened_instances(out, oi, scene.draw_opened_instances[di])
 					}
+					row_id_set(exp, oi, -1)
 				}
 			}
 			continue
@@ -1592,10 +1625,149 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 			if opened := instance_opened(d.model, d_opened, opened_insts, k, inst.transform if len(insts) > 0 else 1); opened != {} {
 				opened_set(out, len(out.draws), opened * linalg.inverse(M))
 			}
+			row_id_set(exp, len(out.draws), i32(k))
 			append(&out.draws, Draw{geometry = dyn_id, model = linalg.MATRIX4F32_IDENTITY, material = mat})
 		}
 	}
+	instance_rows(exp, out, geos, view)
 	return out
+}
+
+// Expanded draw `ei`'s own row's index (Expanded_Draws.row_ids).
+@(private = "file")
+row_id_set :: proc(exp: ^Expanded_Draws, ei: int, id: i32) {
+	table_grow(&exp.row_ids, ei + 1)
+	exp.row_ids[ei] = id
+}
+
+// Every draw's instance rows (`Expanded_Draws.rows`, by `draw_rows`) and
+// bounds: its instances placed by its model, each at the shutter's
+// opening (as now when it has no state then), tinted by its colour and
+// emissive (an outline's not); a draw without instances is one row of
+// its own. A blended or transmissive draw's instances go far to near
+// through `view`, as draws do (draw_order).
+@(private = "file")
+instance_rows :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, view: Mat4) {
+	n := len(scene.draws)
+	total := 0
+	for di in 0 ..< n {
+		total += max(len(scene_draw_instances(scene, di)), 1)
+	}
+	table_grow_non_zero(&exp.rows, total)
+	exp.row_count = total
+	table_grow_non_zero(&exp.draw_rows, n)
+	table_grow_non_zero(&exp.bounds, n)
+	table_grow_non_zero(&exp.tinted, n)
+	ids := exp.row_ids[:] if scene == &exp.scene else nil
+	at := 0
+	for di in 0 ..< n {
+		d := scene.draws[di]
+		insts := scene_draw_instances(scene, di)
+		opened_insts := scene_draw_opened_instances(scene, di)
+		if len(opened_insts) != len(insts) {
+			opened_insts = nil
+		}
+		d_opened := scene_draw_opened(scene, di)
+		id := ids[di] if di < len(ids) else 0
+		count := max(len(insts), 1)
+		rows := exp.rows[at:][:count]
+		exp.draw_rows[di] = {u32(at), u32(count)}
+		at += count
+		b := Draw_Bound{radius = -1}
+		_, local, seen := draw_sphere(geos, d.geometry, 1, scene_draw_joints(scene, di), scene_draw_morphs(scene, di), exp)
+		b.local = local
+		if len(insts) == 0 {
+			rows[0] = instance_row(d.model, d_opened if d_opened != {} else d.model, {1, 1, 1, f32(max(id, 0))}, {})
+			if seen {
+				b.centre, b.radius = d.model[3].xyz, local * mat_scale(d.model)
+			}
+			exp.bounds[di] = b
+			exp.tinted[di] = false
+			continue
+		}
+		tinted := id >= 0
+		lit_emissive := .Shadow_Only not_in d.material.flags
+		lo, hi := Vec3(max(f32)), Vec3(-max(f32))
+		any_tint := false
+		for inst, k in insts {
+			model := d.model * inst.transform
+			opened := instance_opened(d.model, d_opened, opened_insts, k, inst.transform)
+			tint := Vec4{1, 1, 1, f32(k)}
+			emissive: Vec4
+			if tinted && (inst.has_color || inst.color != {}) {
+				tint.rgb = linear(inst.color)
+			}
+			if tinted && lit_emissive && (inst.has_emissive || inst.emissive != {}) {
+				emissive = {0, 0, 0, 1}
+				emissive.rgb = linear(inst.emissive) * d.material.emissive_intensity
+			}
+			rows[k] = instance_row(model, opened if opened != {} else model, tint, emissive)
+			any_tint ||= tint.rgb != 1 || emissive.w != 0
+			r := local * mat_scale(model)
+			lo, hi = linalg.min(lo, model[3].xyz - r), linalg.max(hi, model[3].xyz + r)
+		}
+		if seen {
+			b.centre = (lo + hi) * 0.5
+			for row in rows {
+				b.radius = max(b.radius, linalg.length(row.model[3].xyz - b.centre) + local * mat_scale(instance_model(row)))
+			}
+		}
+		exp.bounds[di] = b
+		exp.tinted[di] = any_tint
+		if blended(d.material) || transmissive(d.material) {
+			sort_rows(exp, rows, view)
+		}
+	}
+}
+
+@(private = "file")
+instance_row :: proc "contextless" (model, opened: Mat4, tint, emissive: Vec4) -> (r: Instance_Row) {
+	nm := normal_matrix(model)
+	r.model = {model[0], model[1], model[2], model[3]}
+	r.normal = {{nm[0, 0], nm[1, 0], nm[2, 0], 0}, {nm[0, 1], nm[1, 1], nm[2, 1], 0}, {nm[0, 2], nm[1, 2], nm[2, 2], 0}}
+	r.opened = {opened[0], opened[1], opened[2], opened[3]}
+	r.tint, r.emissive = tint, emissive
+	return
+}
+
+// Each draw whose instances carry colours or emissives of their own reads
+// them (`.Instance_Tint`; `expand_draws`' `exp`).
+instance_tints :: proc "contextless" (materials: []Shading_Material, exp: ^Expanded_Draws) {
+	for &m, i in materials {
+		if exp.tinted[i] {
+			m.flags += {.Instance_Tint}
+		}
+	}
+}
+
+// A row's model.
+instance_model :: #force_inline proc "contextless" (r: Instance_Row) -> Mat4 {
+	return transmute(Mat4)r.model
+}
+
+// A blended draw's instances far to near through `view`, each kept by its
+// index at equal depth.
+@(private = "file")
+sort_rows :: proc(exp: ^Expanded_Draws, rows: []Instance_Row, view: Mat4) {
+	table_grow_non_zero(&exp.row_keys, len(rows))
+	table_grow_non_zero(&exp.row_sorted, len(rows))
+	keys := exp.row_keys[:len(rows)]
+	for r, k in rows {
+		keys[k] = depth_key((view * r.model[3]).z) << 32 | u64(k)
+	}
+	slice.sort(keys)
+	sorted := exp.row_sorted[:len(rows)]
+	for key, k in keys {
+		sorted[k] = rows[key & 0xFFFF_FFFF]
+	}
+	copy(rows, sorted)
+}
+
+// A depth's bits as an unsigned integer, in the floats' order (-0 as 0).
+@(private = "file")
+depth_key :: #force_inline proc "contextless" (z: f32) -> u64 {
+	b := transmute(u32)z if z != 0 else 0
+	return u64(~b if b >> 31 != 0 else b | 0x8000_0000)
 }
 
 // An expanded draw `ei`'s model at the shutter's opening (zero: none).
@@ -1758,53 +1930,43 @@ point_hidden :: proc "contextless" (c: Camera, depths: []f32, width, height: int
 // farthest from the camera first, as three.js orders them. `snapshot` is
 // where the frame is kept for the transmissive draws to see through: the
 // first transmissive one's place (len(order): none).
-draw_order :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view, proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws = nil) -> (snapshot: int) {
+draw_order :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view, proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws) -> (snapshot: int) {
 	clear(order)
-	n := len(scene.draws)
 	materials := scene_materials(scene)
-	models := scene.draws.model[:n]
-	geometries := scene.draws.geometry[:n]
 	view_proj := proj * view
-	seen :: #force_inline proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, m: Material, i: int, geometries: []Geometry_Id, models: []Mat4, view_proj: Mat4, exp: ^Expanded_Draws) -> bool {
-		return (m.shader == 0 || shader_get(shaders, m.shader) != nil) && draw_seen(geos, geometries[i], models[i], view_proj, scene_draw_joints(scene, i), scene_draw_morphs(scene, i), exp)
+	seen :: #force_inline proc(shaders: ^Shaders, m: Material, b: Draw_Bound, view_proj: Mat4) -> bool {
+		return (m.shader == 0 || shader_get(shaders, m.shader) != nil) && draw_seen(b, view_proj)
 	}
 	for m, i in materials {
-		if !blended(m) && !transmissive(m) && seen(scene, geos, shaders, m, i, geometries, models, view_proj, exp) {
+		if !blended(m) && !transmissive(m) && seen(shaders, m, exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
 	snapshot = len(order)
 	for m, i in materials {
-		if transmissive(m) && seen(scene, geos, shaders, m, i, geometries, models, view_proj, exp) {
+		if transmissive(m) && seen(shaders, m, exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
 	first := len(order)
 	for m, i in materials {
-		if blended(m) && !transmissive(m) && seen(scene, geos, shaders, m, i, geometries, models, view_proj, exp) {
+		if blended(m) && !transmissive(m) && seen(shaders, m, exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
 	if snapshot == first {
 		snapshot = len(order)
 	}
-	// The view z of the model's origin.
-	depth :: #force_inline proc "contextless" (model, view: Mat4) -> f32 {
-		return (view * model[3]).z
-	}
-	// A depth's bits as an unsigned integer, in the floats' order (-0 as 0).
-	depth_key :: #force_inline proc "contextless" (z: f32) -> u64 {
-		b := transmute(u32)z if z != 0 else 0
-		return u64(~b if b >> 31 != 0 else b | 0x8000_0000)
-	}
-	// Each span far to near, draws at one depth in the order listed: a
-	// draw's key above its index, sorted. A span lists its draws by
-	// increasing index, so that is the stable sort by depth.
+	// Each span far to near by the view z of the draw's centre (its
+	// model's origin; its instances' bounds' centre), draws at one depth in
+	// the order listed: a draw's key above its index, sorted. A span lists
+	// its draws by increasing index, so that is the stable sort by depth.
 	#assert(size_of(int) == size_of(u64))
 	for span in ([2][]int{order[min(snapshot, first):first], order[first:]}) {
 		keys := slice.reinterpret([]u64, span)
 		for &k in keys {
-			k |= depth_key(depth(models[k], view)) << 32
+			c := exp.bounds[k].centre
+			k |= depth_key((view * Vec4{c.x, c.y, c.z, 1}).z) << 32
 		}
 		slice.sort(keys)
 		for &k in keys {
@@ -1818,17 +1980,6 @@ draw_order :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view, pr
 // the standard material's; not particles').
 transmissive :: #force_inline proc "contextless" (m: Material) -> bool {
 	return m.transmission > 0 && m.shader == 0 && m.mode != .Sprites && .Basic not_in m.flags && .Toon not_in m.flags && .Shadow_Only not_in m.flags
-}
-
-// Each transmissive draw's model axis scales (three.js scales the
-// refracted ray by them).
-transmission_scale :: proc "contextless" (materials: []Shading_Material, models: []Mat4) {
-	for &m, i in materials {
-		if .Transmission in m.flags {
-			md := models[i]
-			m.layers.scale = {linalg.length(md[0].xyz), linalg.length(md[1].xyz), linalg.length(md[2].xyz)}
-		}
-	}
 }
 
 // The scene mirrored in its reflector for a frame (`mirror_view`): the
@@ -1849,7 +2000,7 @@ Mirror_View :: struct {
 // The frame's view of the scene in `Scene.reflector`: there when the camera
 // is in front of it and a surface that shows it (`.Reflection` in
 // `materials`, the frame's shading materials) is in view.
-mirror_view :: proc(scene: ^Scene, materials: []Shading_Material, geos: ^Geometries, view, proj: Mat4, width, height: int, exp: ^Expanded_Draws = nil) -> (mv: Mirror_View, ok: bool) {
+mirror_view :: proc(scene: ^Scene, materials: []Shading_Material, geos: ^Geometries, view, proj: Mat4, width, height: int, exp: ^Expanded_Draws) -> (mv: Mirror_View, ok: bool) {
 	n := linalg.normalize0(scene.reflector.normal)
 	if n == {} {
 		return
@@ -1862,7 +2013,7 @@ mirror_view :: proc(scene: ^Scene, materials: []Shading_Material, geos: ^Geometr
 	view_proj := proj * view
 	shown := false
 	for m, i in materials[:len(scene.draws)] {
-		if .Reflection in m.flags && draw_seen(geos, scene.draws[i].geometry, scene.draws[i].model, view_proj, scene_draw_joints(scene, i), scene_draw_morphs(scene, i), exp) {
+		if .Reflection in m.flags && draw_seen(exp.bounds[i], view_proj) {
 			shown = true
 			break
 		}
@@ -1898,7 +2049,7 @@ mirror_view :: proc(scene: ^Scene, materials: []Shading_Material, geos: ^Geometr
 
 // The draws the mirror shows, in drawing order through `mirror_view`'s
 // view: all but the particles, shadow catchers and surfaces showing it.
-mirror_order :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, materials: []Shading_Material, view, proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws = nil) {
+mirror_order :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, materials: []Shading_Material, view, proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws) {
 	draw_order(scene, geos, shaders, view, proj, order, exp)
 	kept := 0
 	for di in order^ {
@@ -2096,8 +2247,6 @@ Shading_Layers :: struct {
 	// In the model's units; at a point, the refracted ray's length in the
 	// world's (`refraction`).
 	thickness:           f32,
-	// The draw's model's axis scales (`transmission_scale`).
-	scale:               Vec3,
 	ior:                 f32,
 	// Absorption per world unit (log of the attenuation colour over its
 	// distance; 0: none).
@@ -2144,6 +2293,9 @@ Shading_Flag :: enum u8 {
 	Clearcoat_Normal_Map,
 	// Shows the scene mirrored in the reflector (`.Reflector`).
 	Reflection,
+	// Its instances carry colours or emissives of their own
+	// (Instance_Row.tint, .emissive: `instance_tints`).
+	Instance_Tint,
 }
 
 Shading_Flags :: bit_set[Shading_Flag; u32]
@@ -2290,7 +2442,6 @@ shading_materials :: proc(materials: []Material, out: ^[dynamic]Shading_Material
 			sheen               = linear(m.sheen_color),
 			transmission        = clamp(m.transmission, 0, 1),
 			thickness           = max(m.thickness, 0),
-			scale               = 1,
 			ior                 = ior,
 		}
 		if m.attenuation_distance > 0 {

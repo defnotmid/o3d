@@ -683,13 +683,15 @@ test_gltf_morph_targets :: proc(t: ^testing.T) {
 	view, proj := camera_matrices(scene.camera, 64, 64)
 	order: [dynamic]int
 	defer delete(order)
+	exp: Expanded_Draws
+	defer expanded_draws_destroy(&exp)
 	gltf_draw(&scene, &model, transform = compose({0, -1.9, 0}))
-	draw_order(&scene, &geos, nil, view, proj, &order)
+	draw_order(expand_draws(&exp, &scene, &geos, view, proj, 64, 64), &geos, nil, view, proj, &order, &exp)
 	testing.expect_value(t, len(order), 0)
 
 	scene_clear(&scene)
 	gltf_draw(&scene, &model, transform = compose({0, -1.9, 0}), morphs = {{name = "Tall", weight = 1.5}})
-	draw_order(&scene, &geos, nil, view, proj, &order)
+	draw_order(expand_draws(&exp, &scene, &geos, view, proj, 64, 64), &geos, nil, view, proj, &order, &exp)
 	testing.expect_value(t, len(order), 1)
 }
 

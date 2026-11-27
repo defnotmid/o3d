@@ -165,6 +165,9 @@ Job :: struct {
 	joint_table:          [dynamic]o3d.Mat4,
 	joint_bases:          [dynamic][2]u32,
 	custom_skinned:       Pool_Buffer,
+	// The frame's instance rows (`Expanded_Draws.rows`): every draw is
+	// one instanced draw of its rows.
+	instance_rows:        Pool_Buffer,
 }
 
 job_destroy :: proc(g: ^GPU, job: ^Job) {
@@ -187,7 +190,7 @@ job_destroy :: proc(g: ^GPU, job: ^Job) {
 	delete(job.velocity_programs)
 	delete(job.material_blocks)
 	delete(job.mirror_order)
-	for b in ([]^Pool_Buffer{&job.dynamic_vertices, &job.dynamic_indices, &job.custom_skinned, &job.sprite_rows, &job.joints}) {
+	for b in ([]^Pool_Buffer{&job.dynamic_vertices, &job.dynamic_indices, &job.custom_skinned, &job.sprite_rows, &job.joints, &job.instance_rows}) {
 		retire_buffer(g.device, g.retired, b.buffer)
 	}
 	delete(job.order)
@@ -213,7 +216,7 @@ Upload :: struct {
 
 // What `geos` added since the last frame.
 @(private = "file")
-upload_geometry :: proc(g: ^GPU, geos: ^o3d.Geometries, out: ^[dynamic; 10]Upload) {
+upload_geometry :: proc(g: ^GPU, geos: ^o3d.Geometries, out: ^[dynamic; 16]Upload) {
 	append(out, Upload{&g.vertices, {.VERTEX}, mem.slice_to_bytes(geos.vertices[:])})
 	append(out, Upload{&g.skin_vertices, {.VERTEX}, mem.slice_to_bytes(geos.skin_vertices[:])})
 	append(out, Upload{&g.morph_deltas, {.GRAPHICS_STORAGE_READ}, mem.slice_to_bytes(geos.morph_deltas[:])})
@@ -223,7 +226,7 @@ upload_geometry :: proc(g: ^GPU, geos: ^o3d.Geometries, out: ^[dynamic; 10]Uploa
 
 // The job's expanded line/point geometry when present, whole.
 @(private = "file")
-upload_dynamic :: proc(job: ^Job, out: ^[dynamic; 10]Upload) {
+upload_dynamic :: proc(job: ^Job, out: ^[dynamic; 16]Upload) {
 	if len(job.expanded.vertices) == 0 || len(job.expanded.indices) == 0 {
 		return
 	}
@@ -241,7 +244,7 @@ upload_dynamic :: proc(job: ^Job, out: ^[dynamic; 10]Upload) {
 // vertices into `job.custom_skinned` before the render pass so the user's
 // vertex shader receives posed positions and normals.
 @(private = "file")
-upload_custom_skinned :: proc(job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, out: ^[dynamic; 10]Upload) {
+upload_custom_skinned :: proc(job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, out: ^[dynamic; 16]Upload) {
 	clear(&job.custom_skinned_verts)
 	o3d.table_grow_non_zero(&job.custom_skinned_first, len(scene.draws))
 	o3d.table_grow_non_zero(&job.custom_opened_first, len(scene.draws))
@@ -426,10 +429,11 @@ draw_depth :: proc(g: ^GPU, job: ^Job, draws: []int, view_proj: o3d.Mat4, map_te
 			bound = p
 		}
 		bind_program(g, job, pass, x, m, nil, false)
+		rows := job.expanded.draw_rows[di]
 		db: o3d.Draw_Block = ---
-		o3d.draw_block(&db, view_proj * d.model, d.model, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di])
+		o3d.draw_block(&db, view_proj, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di], rows, d.material.projection == .Object)
 		push_program_blocks(cmd, x, &db, &job.material_blocks[di], &job.frame)
-		draw_program_geometry(g, pass, x, geo, vbuf, db.morph_info.x > 0, &bound_vb)
+		draw_program_geometry(g, pass, x, geo, vbuf, db.morph_info.x > 0, rows.count, &bound_vb)
 	}
 }
 
@@ -508,7 +512,8 @@ draw_velocity :: proc(g: ^GPU, job: ^Job, cmd: ^sdl.GPUCommandBuffer) {
 			vbs := [2]sdl.GPUBufferBinding{now, then}
 			sdl.BindGPUVertexBuffers(pass, 0, &vbs[0], 2)
 			bound_vb = nil
-			sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, 0, 0)
+			bind_custom_rows(job, pass, sh.depth.vertex)
+			sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, job.expanded.draw_rows[di].count, geo.first_index, 0, 0)
 			continue
 		}
 		id := job.velocity_programs[di]
@@ -528,13 +533,13 @@ draw_velocity :: proc(g: ^GPU, job: ^Job, cmd: ^sdl.GPUCommandBuffer) {
 		// Now, and as at the shutter's opening (the draw's model, morph
 		// weights and joints then, each as now when it has none).
 		weights := o3d.scene_draw_morphs(scene, di)
+		rows := job.expanded.draw_rows[di]
 		db: o3d.Draw_Block = ---
-		o3d.draw_block(&db, job.view_proj * d.model, d.model, geo, weights, job.joint_bases[di])
-		model := o3d.scene_draw_opened(scene, di)
+		o3d.draw_block(&db, job.view_proj, geo, weights, job.joint_bases[di], rows, d.material.projection == .Object)
 		opened_weights := o3d.scene_draw_opened_morphs(scene, di)
-		o3d.draw_block_opened(&db, job.opened_view_proj * (model if model != {} else d.model), geo, opened_weights if opened_weights != nil else weights)
+		o3d.draw_block_opened(&db, job.opened_view_proj, geo, opened_weights if opened_weights != nil else weights)
 		push_program_blocks(cmd, x, &db, &job.material_blocks[di], &job.frame)
-		draw_program_geometry(g, pass, x, geo, vbuf, db.morph_info.x > 0 || db.opened_morph_info.x > 0, &bound_vb)
+		draw_program_geometry(g, pass, x, geo, vbuf, db.morph_info.x > 0 || db.opened_morph_info.x > 0, rows.count, &bound_vb)
 	}
 }
 
@@ -660,14 +665,15 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 	lights: [o3d.MAX_LIGHTS]o3d.Shading_Light
 	nl := o3d.shading_lights(active.lights[:], &lights)
 	o3d.shading_materials(o3d.scene_materials(active), &job.materials, textures)
-	o3d.transmission_scale(job.materials[:len(active.draws)], active.draws.model[:len(active.draws)])
+	o3d.instance_tints(job.materials[:len(active.draws)], &job.expanded)
 	o3d.sprite_materials(active, geos, &job.expanded, job.materials[:])
 	// The mirror's view first: its receivers count for the shadows' fit.
 	mv: o3d.Mirror_View
 	mv, job.reflect = o3d.mirror_view(active, job.materials[:], geos, view, proj, int(width), int(height), &job.expanded)
 	views := [2]o3d.Mat4{proj * view, proj * mv.view}
 	ns := o3d.frame_shadows(active, geos, shaders, views[:1 + int(job.reflect)], &job.shadows, &job.expanded)
-	o3d.shader_blocks(active, shaders, view, proj, job.shadows[:ns], &job.blocks)
+	rows := job.expanded.draw_rows[:len(active.draws)]
+	o3d.shader_blocks(active, shaders, rows, view, proj, job.shadows[:ns], &job.blocks)
 	for si in 0 ..< ns {
 		if !ensure_shadow(g, job, si, u32(job.shadows[si].size)) {
 			return .Out_Of_Memory
@@ -697,7 +703,7 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 			frame      = {f32(width), f32(height), 0, 0},
 		}
 		job.motion_params = o3d.motion_params(active.camera, int(height))
-		o3d.depth_blocks(active, shaders, view, proj, ov, op, int(width), int(height), job.shadows[:ns], &job.depth_blocks)
+		o3d.depth_blocks(active, shaders, rows, view, proj, ov, op, int(width), int(height), job.shadows[:ns], &job.depth_blocks)
 		for di in job.depth_draws {
 			if m := &job.materials[di]; m.shader != 0 {
 				custom_depth_pipeline(g, shaders, m.shader, active.draws[di].material.side)
@@ -730,7 +736,7 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 			return .Out_Of_Memory
 		}
 		o3d.mirror_order(active, geos, shaders, job.materials[:], mv.view, proj, &job.mirror_order, &job.expanded)
-		o3d.shader_blocks(active, shaders, mv.view, proj, job.shadows[:ns], &job.mirror_blocks, mv.eye)
+		o3d.shader_blocks(active, shaders, rows, mv.view, proj, job.shadows[:ns], &job.mirror_blocks, mv.eye)
 		job.mirror_view_proj = proj * mv.view
 		// The mirror's pass: through the mirrored camera at its size, what
 		// is behind the plane left out.
@@ -763,7 +769,7 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 			job.shadow_programs[i] = o3d.program_get(&g.programs, o3d.depth_key(&m, skinned, false))
 		}
 		if m.shader != 0 {
-			job.material_blocks[i] = o3d.material_block(&m, {}, geo.curve_table)
+			job.material_blocks[i] = o3d.material_block(&m, geo.curve_table)
 			continue
 		}
 		if job.depth {
@@ -773,11 +779,7 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 		if job.reflect {
 			job.mirror_programs[i] = o3d.program_get(&g.programs, o3d.program_key(&m, skinned, true, shape))
 		}
-		frame: o3d.Projection_Frame
-		if .Triplanar in m.flags {
-			frame = o3d.projection_frame(d.material.projection, d.model)
-		}
-		job.material_blocks[i] = o3d.material_block(&m, frame, geo.sprite_table if geo.mode == .Sprites else geo.curve_table)
+		job.material_blocks[i] = o3d.material_block(&m, geo.sprite_table if geo.mode == .Sprites else geo.curve_table)
 	}
 	o3d.frame_block(&job.frame, active.camera, active.camera.position, proj * view, int(width), int(height), lights[:nl], job.shadows[:ns], job.env, active.fog)
 	for si in 0 ..< ns {
@@ -822,13 +824,17 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 		return .Device
 	}
 	pass := sdl.BeginGPUCopyPass(cmd)
-	uploads: [dynamic; 10]Upload
+	uploads: [dynamic; 16]Upload
 	upload_geometry(g, geos, &uploads)
 	upload_dynamic(job, &uploads)
 	upload_custom_skinned(job, active, geos, &uploads)
 	if len(job.joint_table) > 0 {
 		job.joints.uploaded = 0
 		append(&uploads, Upload{&job.joints, {.GRAPHICS_STORAGE_READ}, mem.slice_to_bytes(job.joint_table[:])})
+	}
+	if n := job.expanded.row_count; n > 0 {
+		job.instance_rows.uploaded = 0
+		append(&uploads, Upload{&job.instance_rows, {.GRAPHICS_STORAGE_READ}, mem.slice_to_bytes(job.expanded.rows[:n])})
 	}
 	err := upload_pools(g, uploads[:], pass)
 	if err == nil {
@@ -1068,7 +1074,8 @@ draw_list :: proc(g: ^GPU, job: ^Job, pass: ^sdl.GPURenderPass, cmd: ^sdl.GPUCom
 			}
 			sdl.BindGPUVertexBuffers(pass, 0, &vb, 1)
 			bound_vb = nil
-			sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, 0, 0)
+			bind_custom_rows(job, pass, o3d.shader_module(o3d.shader_get(shaders, m.shader), .Vertex))
+			sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, job.expanded.draw_rows[di].count, geo.first_index, 0, 0)
 			continue
 		}
 		// o3d's own: the draw's variant, its maps, buffers and blocks.
@@ -1090,10 +1097,11 @@ draw_list :: proc(g: ^GPU, job: ^Job, pass: ^sdl.GPURenderPass, cmd: ^sdl.GPUCom
 			bound = p
 		}
 		bind_program(g, job, pass, x, m, shadow_maps, mirrored)
+		rows := job.expanded.draw_rows[di]
 		db: o3d.Draw_Block = ---
-		o3d.draw_block(&db, view_proj * d.model, d.model, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di])
+		o3d.draw_block(&db, view_proj, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di], rows, d.material.projection == .Object)
 		push_program_blocks(cmd, x, &db, &job.material_blocks[di], frame)
-		draw_program_geometry(g, pass, x, geo, vbuf, db.morph_info.x > 0, &bound_vb)
+		draw_program_geometry(g, pass, x, geo, vbuf, db.morph_info.x > 0, rows.count, &bound_vb)
 	}
 }
 // The frame's depth map from the job's last render of a scene with
@@ -1204,6 +1212,8 @@ bind_program :: proc(g: ^GPU, job: ^Job, pass: ^sdl.GPURenderPass, x: ^o3d.Progr
 			sdl.BindGPUVertexStorageBuffers(pass, u32(i), &g.morph_deltas.buffer, 1)
 		case .Skin_Joints:
 			sdl.BindGPUVertexStorageBuffers(pass, u32(i), &job.joints.buffer, 1)
+		case .Instance_Rows:
+			sdl.BindGPUVertexStorageBuffers(pass, u32(i), &job.instance_rows.buffer, 1)
 		}
 	}
 	for b, i in x.fragment_buffers {
@@ -1283,11 +1293,22 @@ push_program_blocks :: proc(cmd: ^sdl.GPUCommandBuffer, x: ^o3d.Program, db: ^o3
 	}
 }
 
-// A variant's draw of `geo`: a skinned one's skin beside its vertices;
-// counted from 0 when its vertex stage reads gl_VertexID (morph targets,
-// quads), else from the geometry's first vertex.
+// A ShaderMaterial's storage buffer (its vertex stage's one: the frame's
+// instance rows) into the open pass.
 @(private = "file")
-draw_program_geometry :: proc(g: ^GPU, pass: ^sdl.GPURenderPass, x: ^o3d.Program, geo: o3d.Geometry, vbuf: ^sdl.GPUBuffer, morphed: bool, bound_vb: ^^sdl.GPUBuffer) {
+bind_custom_rows :: proc(job: ^Job, pass: ^sdl.GPURenderPass, m: ^oksl.Module) {
+	if len(m.storage_buffers) > 0 {
+		sdl.BindGPUVertexStorageBuffers(pass, 0, &job.instance_rows.buffer, 1)
+	}
+}
+
+// A variant's draw of `geo`, `instances` of it (gl_InstanceID from 0, as
+// every target counts with a first instance of 0): a skinned one's skin
+// beside its vertices; counted from 0 when its vertex stage reads
+// gl_VertexID (morph targets, quads), else from the geometry's first
+// vertex.
+@(private = "file")
+draw_program_geometry :: proc(g: ^GPU, pass: ^sdl.GPURenderPass, x: ^o3d.Program, geo: o3d.Geometry, vbuf: ^sdl.GPUBuffer, morphed: bool, instances: u32, bound_vb: ^^sdl.GPUBuffer) {
 	if x.key.geometry == .Skinned {
 		vbs := [2]sdl.GPUBufferBinding {
 			{buffer = vbuf, offset = geo.first_vertex * size_of(o3d.Vertex)},
@@ -1295,17 +1316,17 @@ draw_program_geometry :: proc(g: ^GPU, pass: ^sdl.GPURenderPass, x: ^o3d.Program
 		}
 		sdl.BindGPUVertexBuffers(pass, 0, &vbs[0], 2)
 		bound_vb^ = nil
-		sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, 0, 0)
+		sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, instances, geo.first_index, 0, 0)
 	} else if (morphed || x.key.geometry == .Quads) && geo.first_vertex > 0 {
 		sdl.BindGPUVertexBuffers(pass, 0, &sdl.GPUBufferBinding{buffer = vbuf, offset = geo.first_vertex * size_of(o3d.Vertex)}, 1)
 		bound_vb^ = nil
-		sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, 0, 0)
+		sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, instances, geo.first_index, 0, 0)
 	} else {
 		if bound_vb^ != vbuf {
 			sdl.BindGPUVertexBuffers(pass, 0, &sdl.GPUBufferBinding{buffer = vbuf}, 1)
 			bound_vb^ = vbuf
 		}
-		sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, 1, geo.first_index, i32(geo.first_vertex), 0)
+		sdl.DrawGPUIndexedPrimitives(pass, geo.index_count, instances, geo.first_index, i32(geo.first_vertex), 0)
 	}
 }
 

@@ -118,7 +118,7 @@ shade_fragment :: proc(p: ^Programs, m: ^Shading_Material, lights: []Shading_Lig
 			v.xyz = world
 		case "v_normal":
 			v.xyz = normal
-		case "v_color":
+		case "v_color", "v_tint":
 			v = 1
 		}
 		for k in 0 ..< int(in_.type.rows) {

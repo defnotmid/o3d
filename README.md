@@ -140,7 +140,10 @@ What is known about three.js carries over:
   `modelViewMatrix`, `projectionMatrix`, `viewMatrix`, `normalMatrix`,
   `cameraPosition`, `isOrthographic`, plus `instanceColor` and `instanceId`:
   an instanced draw's instance colour, linear as three.js's, white without
-  one, and 0-based index)
+  one, and 0-based index; `modelMatrix`, `modelViewMatrix` and
+  `normalMatrix` are the instance's, and the shader's `main` runs inside
+  o3d's, which passes the instance's colour and index on to the fragment
+  stage)
   and attributes (`position`, `normal`, `uv`), compiled by [oksl](https://github.com/defnotmid/oksl) on both
   renderers (set `Shaders.formats` to `sdlgpu.shader_formats(&gpu)` before
   the first shader the GPU draws; left empty, shaders compile for the
@@ -252,7 +255,10 @@ What is known about three.js carries over:
   `scene_instances` and `scene_set_draw_instances` with per-instance
   `transform`, optional `color` (multiplying the material's) and optional
   `emissive` (in place of the material's, times its intensity: the lit dots
-  of an LED matrix glow past 1 for bloom). The same primitive parameters give the same
+  of an LED matrix glow past 1 for bloom). An instanced draw stays one
+  draw of its instances (the GPU's instance count, one job in the software
+  renderer); a blended one's instances are drawn far to near within it.
+  The same primitive parameters give the same
   id, so a frame may ask for `box(1, 1, 1)` every time; `primitive(key)` makes
   one from its `Geometry_Key` alone. Geometry is kept (never freed), so a
   shape changes over time through the draw's transform, as three.js
@@ -451,13 +457,19 @@ needs), where its shapes would draw garbage.
   and normalized weights) for skinned meshes, and a separate array of
   `Morph_Delta` (position and normal deltas, 32 bytes) for morphed meshes so
   meshes without skinning or morph targets pay nothing. Before rendering a
-  frame, `expand_draws` expands instanced draws (`scene.instances`) and turns
-  `.Lines` / `.Points` draws into camera-facing quad triangles in reusable
-  scratch buffers (`Expanded_Draws`, zero warm-frame allocations), returning
-  `scene` unchanged when no draw uses instancing, lines, or points. The GPU
-  mirrors the static geometry arrays in vertex, index, and storage buffers
-  (uploading only what is new) and uploads any expanded line/point vertices
-  into reusable dynamic vertex/index buffers.
+  frame, `expand_draws` turns `.Lines` / `.Points` draws, outlines and
+  exact shapes into the view's triangles in reusable scratch buffers
+  (`Expanded_Draws`, zero warm-frame allocations), returning `scene`
+  unchanged when no draw needs it, then writes every draw's instance rows
+  (`Instance_Row`: model, normal matrix, model at the shutter's opening,
+  colour and emissive; a draw without instances is one row) and its
+  bounds over them. Every vertex stage places its vertex by its row
+  (`gl_InstanceID` past the draw's first), so the GPU draws an instanced
+  draw once with its instance count and the software renderer runs its
+  instances through one job. The GPU mirrors the static geometry arrays in
+  vertex, index, and storage buffers (uploading only what is new) and
+  uploads the expanded vertices and the rows into reusable dynamic
+  buffers.
 - **glTF (`gltf_read.odin`, `gltf.odin`):** `gltf_read` reads a `.gltf`
   (external, data-URI or GLB buffers) or `.glb` into a `Gltf_Document`, the
   file's tables as flat arrays referring to each other by index, its JSON
@@ -974,7 +986,7 @@ For onimite:
    draw by sample, which equals the mesh, so this waits on a need.
 
 Metal: checked on an Apple Silicon Mac (macOS 27), last with the shader
-formats for Direct3D 12: `tools/gpu_check` passes all 50 cases (the parity cases, external
+instanced draws: `tools/gpu_check` passes all 52 cases (the parity cases, external
 textures, prepared jobs, depth and depth image), and onimite's notarized
 macOS release draws its 3D examples on Metal as on the CPU.
 

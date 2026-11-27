@@ -84,6 +84,8 @@ PARITY_CASES := [?]Parity_Case {
 	{"bloom_motion_focus", 271, 171, build_bloom_motion_focus},
 	{"two_sided", 240, 180, build_two_sided},
 	{"vertex_id", 240, 180, build_vertex_id},
+	{"instances", 240, 180, build_instances},
+	{"instances_motion", 240, 180, build_instances_motion},
 }
 
 // Two-sided surfaces, lit on the side the eye sees: planes from behind (smooth,
@@ -2632,3 +2634,174 @@ build_motion_custom :: proc(a: ^Parity_Assets) -> string {
 	c.opened = o3d.Camera_Pose{position = c.position + {0.2, 0, 0}, target = c.target + {0.2, 0, 0}, fov = c.fov, height = c.height}
 	return ""
 }
+
+// Instanced draws, each one draw of its instances: 144 boxes tinted and
+// some lit by their own emissive, casting shadows; blended spheres
+// overlapping in depth (far to near within their draw); glass boxes
+// scaled unevenly (the refracted ray by each instance's scale); triplanar
+// tori projected in each instance's frame; outlined toon spheres; and a
+// ShaderMaterial reading its instance's modelMatrix, normalMatrix,
+// instanceColor and instanceId.
+@(private = "file")
+build_instances :: proc(a: ^Parity_Assets) -> string {
+	T :: 32
+	check_px: [T * T * 4]u8
+	for y in 0 ..< T {
+		for x in 0 ..< T {
+			i := (y * T + x) * 4
+			v := u8(200 if (x / 4 + y / 4) % 2 == 0 else 70)
+			check_px[i], check_px[i + 1], check_px[i + 2], check_px[i + 3] = v, v, u8(int(v) * 3 / 4), 255
+		}
+	}
+	check := o3d.texture_add(&a.textures, check_px[:], T, T)
+	s := &a.scene
+	o3d.scene_clear(s)
+	s.camera = {position = {0.6, 3.2, 5.4}, target = {0, 0.4, 0}, fov = 45, near = 0.1, far = 40}
+	append(&s.lights, o3d.Light{kind = .Directional, color = {1, 0.96, 0.9}, intensity = 2.6, position = {3, 6, 2}, cast_shadow = true})
+	append(&s.lights, o3d.Light{kind = .Hemisphere, color = {0.7, 0.8, 1}, ground = {0.3, 0.25, 0.2}, intensity = 0.6})
+	floor := o3d.MATERIAL_DEFAULT
+	floor.color, floor.roughness, floor.flags = {0.55, 0.55, 0.6}, 0.85, {.Receive_Shadow}
+	append(&s.draws, o3d.Draw{o3d.plane(&a.geos, 8, 8), o3d.compose({0, 0, 0}, {-math.PI / 2, 0, 0}), floor})
+
+	// 144 boxes on a grid, turned and scaled each, every third lit.
+	boxes := o3d.MATERIAL_DEFAULT
+	boxes.color, boxes.roughness, boxes.metalness = {1, 1, 1}, 0.45, 0.1
+	boxes.emissive_intensity = 1.5
+	boxes.flags = {.Cast_Shadow, .Receive_Shadow}
+	di := len(s.draws)
+	append(&s.draws, o3d.Draw{o3d.box(&a.geos, 0.16, 0.16, 0.16), o3d.compose({0, 0.12, -0.6}), boxes})
+	grid: [144]o3d.Instance
+	for &inst, k in grid {
+		x, z := f32(k % 12) - 5.5, f32(k / 12) - 5.5
+		t := f32(k) / 143
+		inst.transform = o3d.compose({x * 0.3, 0.06 * math.sin(f32(k)), z * 0.22}, {0, f32(k) * 0.37, 0.2 * math.cos(f32(k))}, {1, 0.6 + 0.8 * t, 1})
+		inst.color, inst.has_color = {0.3 + 0.7 * t, 0.9 - 0.6 * t, 0.4 + 0.5 * math.sin(f32(k) * 0.5) * 0.5 + 0.25}, true
+		if k % 3 == 0 {
+			inst.emissive, inst.has_emissive = {1 - t, 0.3, t}, true
+		}
+	}
+	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, grid[:]))
+
+	// Blended spheres in a row toward the camera.
+	glassy := o3d.MATERIAL_DEFAULT
+	glassy.color, glassy.opacity, glassy.roughness = {1, 1, 1}, 0.5, 0.3
+	glassy.flags = {.Transparent}
+	di = len(s.draws)
+	append(&s.draws, o3d.Draw{o3d.sphere(&a.geos, 0.28, 24, 12), o3d.compose({-1.4, 0.55, 0}), glassy})
+	balls := [5]o3d.Instance {
+		{transform = o3d.compose({0, 0, -1.2}), color = {1, 0.2, 0.2}, has_color = true},
+		{transform = o3d.compose({0.15, 0.05, -0.6}), color = {0.2, 1, 0.2}, has_color = true},
+		{transform = o3d.compose({0.3, 0.1, 0}), color = {0.2, 0.3, 1}, has_color = true},
+		{transform = o3d.compose({0.45, 0.15, 0.6}), color = {1, 1, 0.2}, has_color = true},
+		{transform = o3d.compose({0.6, 0.2, 1.2}), color = {1, 0.3, 1}, has_color = true},
+	}
+	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, balls[:]))
+
+	// Glass boxes, scaled unevenly each.
+	glass := o3d.MATERIAL_DEFAULT
+	glass.color, glass.roughness, glass.transmission, glass.thickness, glass.ior = {1, 1, 1}, 0.1, 1, 0.3, 1.5
+	di = len(s.draws)
+	append(&s.draws, o3d.Draw{o3d.box(&a.geos, 0.3, 0.3, 0.3), o3d.compose({1.4, 0.4, 0.8}), glass})
+	panes := [3]o3d.Instance {
+		{transform = o3d.compose({-0.4, 0, 0}, {0, 0.3, 0}, {1, 2, 0.5})},
+		{transform = o3d.compose({0, 0, 0.1}, {0, -0.4, 0}, {2, 1, 0.5})},
+		{transform = o3d.compose({0.4, 0, 0}, {0.3, 0, 0}, {0.6, 1.4, 1.6}), color = {0.6, 0.9, 1}, has_color = true},
+	}
+	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, panes[:]))
+
+	// Triplanar tori, each projected in its own frame.
+	hull := o3d.MATERIAL_DEFAULT
+	hull.color, hull.color_map, hull.roughness = {1, 1, 1}, check, 0.6
+	hull.projection, hull.projection_scale, hull.projection_sharpness = .Object, 2, 4
+	hull.flags = {.Cast_Shadow, .Receive_Shadow}
+	di = len(s.draws)
+	append(&s.draws, o3d.Draw{o3d.torus(&a.geos, 0.22, 0.08, 16, 32), o3d.compose({1.5, 0.35, -1}), hull})
+	rings := [3]o3d.Instance {
+		{transform = o3d.compose({-0.5, 0, 0}, {0.9, 0, 0})},
+		{transform = o3d.compose({0, 0.1, 0}, {0.4, 0.8, 0}, {1.5, 0.8, 1})},
+		{transform = o3d.compose({0.5, 0, 0}, {0, 0.5, 1.1}, {0.8, 0.8, 1.6}), color = {1, 0.6, 0.4}, has_color = true},
+	}
+	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, rings[:]))
+
+	// Outlined toon spheres: the outline not tinted.
+	toon := o3d.MATERIAL_DEFAULT
+	toon.color, toon.outline_width, toon.outline_color = {1, 1, 1}, 0.03, {0.05, 0.05, 0.1}
+	toon.flags = {.Toon}
+	di = len(s.draws)
+	append(&s.draws, o3d.Draw{o3d.sphere(&a.geos, 0.2, 24, 12), o3d.compose({-0.6, 0.25, 1.4}), toon})
+	toons := [2]o3d.Instance {
+		{transform = o3d.compose({0, 0, 0}), color = {1, 0.5, 0.2}, has_color = true},
+		{transform = o3d.compose({0.5, 0, 0.1}, {}, {1, 1.4, 1}), color = {0.3, 0.7, 1}, has_color = true},
+	}
+	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, toons[:]))
+
+	// A ShaderMaterial by its instances.
+	id, errors := o3d.shader(&a.shaders, INSTANCE_VERT, INSTANCE_FRAG)
+	if id == 0 || len(errors) > 0 {
+		return o3d.format_shader_errors(errors, context.temp_allocator)
+	}
+	custom := o3d.MATERIAL_DEFAULT
+	custom.shader = id
+	custom.flags = {.Cast_Shadow}
+	di = len(s.draws)
+	append(&s.draws, o3d.Draw{o3d.capsule(&a.geos, 0.1, 0.3, 6, 12), o3d.compose({0.4, 0.3, 1.6}), custom})
+	pills := [4]o3d.Instance {
+		{transform = o3d.compose({0, 0, 0}, {0, 0, 0.6})},
+		{transform = o3d.compose({0.3, 0, -0.1}, {0, 0, -0.4}, {1, 1.3, 1}), color = {1, 0.4, 0.3}, has_color = true},
+		{transform = o3d.compose({0.6, 0, 0}, {0.5, 0, 0}), color = {0.3, 1, 0.5}, has_color = true},
+		{transform = o3d.compose({0.9, 0.05, 0.1}, {0, 0.8, 0.3}, {1.4, 0.8, 1.4}), color = {0.4, 0.5, 1}, has_color = true},
+	}
+	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, pills[:]))
+	return ""
+}
+
+// build_instances under motion blur: the camera, the boxes and the
+// ShaderMaterial's instances each where they were at the shutter's
+// opening, the blended spheres' draw moved whole.
+@(private = "file")
+build_instances_motion :: proc(a: ^Parity_Assets) -> string {
+	if e := build_instances(a); e != "" {
+		return e
+	}
+	s := &a.scene
+	c := &s.camera
+	c.shutter, c.max_blur = 1.0 / 30, 0.08
+	c.opened = o3d.Camera_Pose{position = c.position + {0.15, 0, 0}, target = c.target + {0.15, 0, 0}, fov = c.fov, height = c.height}
+	for di in 0 ..< len(s.draws) {
+		insts := o3d.scene_draw_instances(s, di)
+		m := s.draws[di].material
+		switch {
+		case len(insts) == 144 || m.shader != 0:
+			then := make([]o3d.Instance, len(insts), context.temp_allocator)
+			for inst, k in insts {
+				then[k] = inst
+				then[k].transform = o3d.compose({0, 0, 0.12 * f32(k % 4) - 0.18}, {0, 0.3, 0}) * inst.transform
+			}
+			o3d.scene_set_draw_opened_instances(s, di, o3d.scene_instances(s, then))
+		case .Transparent in m.flags:
+			o3d.scene_set_draw_opened(s, di, o3d.compose({-0.25, 0, 0}) * s.draws[di].model)
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+INSTANCE_VERT :: `varying vec3 vNormal;
+varying vec3 vWorld;
+void main() {
+  vNormal = normalize(normalMatrix * normal);
+  vec4 w = modelMatrix * vec4(position, 1.0);
+  vWorld = w.xyz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`
+
+@(private = "file")
+INSTANCE_FRAG :: `varying vec3 vNormal;
+varying vec3 vWorld;
+void main() {
+  float l = 0.35 + 0.65 * max(dot(normalize(vNormal), vec3(0.0, 0.0, 1.0)), 0.0);
+  float band = 0.5 + 0.5 * sin(vWorld.y * 30.0);
+  gl_FragColor = vec4(instanceColor * l * (0.6 + 0.12 * instanceId) * (0.8 + 0.2 * band), 1.0);
+}
+`

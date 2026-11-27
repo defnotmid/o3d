@@ -55,20 +55,22 @@ vec2 equirect_uv(vec3 d) {
 }
 `
 
-// The vertex stage's block: the draw's matrices, its active morph targets
-// (bases into the deltas and weights, 4 a row; their count in
-// morph_info.x) and where a skinned draw's joints are in the frame's
-// joint table (`joint_table`: x now, y at the shutter's opening); the
-// frame's depth pass with motion blur: the same at the shutter's opening.
+// The vertex stage's block: the pass's view-projection, the draw's
+// active morph targets (bases into the deltas and weights, 4 a row; their
+// count in morph_info.x), where a skinned draw's joints are in the frame's
+// joint table (`joint_table`: x now, y at the shutter's opening), and its
+// instances (x: its first row in the frame's Instance_Rows, the instance's
+// gl_InstanceID past it; y: 1 when its triplanar maps project in its
+// object's frame); the frame's depth pass with motion blur: the same at
+// the shutter's opening.
 Draw_Block :: struct {
-	mvp:                  Mat4,
-	model:                Mat4,
-	normal:               Mat4,
+	view_proj:            Mat4,
 	morph_bases:          [2][4]u32,
 	morph_weights:        [2][4]f32,
 	morph_info:           [4]u32,
 	skin:                 [4]u32,
-	opened_mvp:           Mat4,
+	instance:             [4]u32,
+	opened_view_proj:     Mat4,
 	opened_morph_bases:   [2][4]u32,
 	opened_morph_weights: [2][4]f32,
 	opened_morph_info:    [4]u32,
@@ -82,13 +84,10 @@ Material_Block :: struct {
 	surface:         [4]f32, // metalness, roughness, ao intensity, alpha cutoff
 	uv_transforms:   [2 * len(Texture_Slot)][4]f32,
 	triplanar:       [4]f32, // repeats per unit, the weights' power
-	to_local:        [3][4]f32,
-	normal_to_local: [3][4]f32,
 	layers:          [4]f32, // f0, clear coat, its roughness, sheen roughness
 	sheen:           [4]f32, // sheen colour (linear); w the material's environment intensity
 	normal_scales:   [4]f32, // the normal map's x and y scale, the coat normal map's
 	transmission:    [4]f32, // transmission, thickness (the model's units), ior
-	scale:           [4]f32, // the model's axis scales
 	attenuation:     [4]f32, // absorption per world unit
 	particle:        [4]f32, // particles: fade distance before the frame's depth
 	table:           [4]u32, // the geometry's table: an exact shape's curve sets, particles' rows
@@ -237,6 +236,7 @@ Program_Buffer :: enum u8 {
 	Skin_Joints, // the vertex stage's: the frame's joint table (`joint_table`)
 	Sprite_Rows, // particles' rows (Expanded_Draws.sprite_rows)
 	Curve_Words, // exact shapes' curves (Geometries.curve_words)
+	Instance_Rows, // the vertex stage's: the frame's (Expanded_Draws.rows)
 }
 
 @(rodata)
@@ -246,6 +246,7 @@ PROGRAM_BUFFER_NAMES := [Program_Buffer]string {
 	.Skin_Joints  = "Skin_Joints",
 	.Sprite_Rows  = "Sprite_Rows",
 	.Curve_Words  = "Curve_Words",
+	.Instance_Rows = "Instance_Rows",
 }
 
 // A field a stage's block holds: from the struct (part 0 or 1 of the
@@ -273,7 +274,7 @@ Program :: struct {
 	// Each attribute's location (-1: not read).
 	attributes: [Program_Attribute]i32,
 	// Each stage's storage buffers in binding order.
-	vertex_buffers:   [2]Program_Buffer,
+	vertex_buffers:   [3]Program_Buffer,
 	fragment_buffers: [2]Program_Buffer,
 	maps:       [oksl.SAMPLER_COUNT]Program_Map,
 	// What the software renderer's triangle corners keep of the vertex
@@ -521,6 +522,9 @@ vertex_prelude :: proc(key: Program_Key) -> string {
 	fmt.sbprintf(&b, "#define GEOMETRY %d\n", int(key.geometry))
 	pass := 1 if key.entry == .Shadow else (2 if key.entry == .Velocity else 0)
 	fmt.sbprintf(&b, "#define PASS %d\n", pass)
+	for f in key.flags & {.Triplanar, .Transmission, .Instance_Tint} {
+		fmt.sbprintf(&b, "#define FLAG_%s 1\n", strings.to_upper(reflect.enum_string(f), context.temp_allocator))
+	}
 	write_uniforms(&b, {Draw_Block})
 	return strings.to_string(b)
 }
@@ -675,8 +679,8 @@ fragment_prelude :: proc(key: Program_Key) -> string {
 // The vertex stage's block for a draw: `mvp` and `model`, its active morph
 // targets (`weights`), and where a skinned draw's joints are in the frame's
 // joint table (`skin`: now and at the shutter's opening).
-draw_block :: proc "contextless" (out: ^Draw_Block, mvp, model: Mat4, geo: Geometry, weights: []f32, skin: [2]u32) {
-	out.mvp, out.model, out.normal = mvp, model, normal_matrix(model)
+draw_block :: proc "contextless" (out: ^Draw_Block, view_proj: Mat4, geo: Geometry, weights: []f32, skin: [2]u32, rows: Instance_Range, object_frame := false) {
+	out.view_proj = view_proj
 	morphs: [MAX_MORPH_TARGETS]Active_Morph
 	n := active_morphs(geo, weights, &morphs)
 	out.morph_bases, out.morph_weights = {}, {}
@@ -686,13 +690,15 @@ draw_block :: proc "contextless" (out: ^Draw_Block, mvp, model: Mat4, geo: Geome
 	}
 	out.morph_info = {u32(n), 0, 0, 0}
 	out.skin = {skin[0], skin[1], 0, 0}
+	out.instance = {rows.first, u32(object_frame), 0, 0}
 }
 
 // The vertex stage's block's part at the shutter's opening (the frame's
-// depth pass with motion blur): the draw's model-view-projection then and
-// its morph weights then (its joints then: Draw_Block.skin.y).
-draw_block_opened :: proc "contextless" (out: ^Draw_Block, mvp: Mat4, geo: Geometry, weights: []f32) {
-	out.opened_mvp = mvp
+// depth pass with motion blur): the camera's view-projection then and the
+// draw's morph weights then (its joints then: Draw_Block.skin.y; its
+// instances then: their rows' opened models).
+draw_block_opened :: proc "contextless" (out: ^Draw_Block, view_proj: Mat4, geo: Geometry, weights: []f32) {
+	out.opened_view_proj = view_proj
 	morphs: [MAX_MORPH_TARGETS]Active_Morph
 	n := active_morphs(geo, weights, &morphs)
 	out.opened_morph_bases, out.opened_morph_weights = {}, {}
@@ -728,9 +734,9 @@ joint_table :: proc(scene: ^Scene, opened: bool, table: ^[dynamic]Mat4, bases: ^
 	}
 }
 
-// The material's part (`frame`: a .Triplanar material's projection;
-// `table`: an exact shape's or particles' geometry's table).
-material_block :: proc "contextless" (m: ^Shading_Material, frame: Projection_Frame = {}, table: u32 = 0) -> (out: Material_Block) {
+// The material's part (`table`: an exact shape's or particles' geometry's
+// table).
+material_block :: proc "contextless" (m: ^Shading_Material, table: u32 = 0) -> (out: Material_Block) {
 	out = {
 		color         = {m.base.r, m.base.g, m.base.b, m.opacity},
 		emissive      = {m.emissive.r, m.emissive.g, m.emissive.b, 0},
@@ -739,7 +745,6 @@ material_block :: proc "contextless" (m: ^Shading_Material, frame: Projection_Fr
 		sheen         = {m.layers.sheen.r, m.layers.sheen.g, m.layers.sheen.b, m.env_intensity},
 		normal_scales = {m.normal_scale.x, m.normal_scale.y, m.layers.coat_normal_scale.x, m.layers.coat_normal_scale.y},
 		transmission  = {m.layers.transmission, m.layers.thickness, m.layers.ior, 0},
-		scale         = {m.layers.scale.x, m.layers.scale.y, m.layers.scale.z, 0},
 		attenuation   = {m.layers.attenuation.r, m.layers.attenuation.g, m.layers.attenuation.b, 0},
 		particle      = {m.softness, 0, 0, 0},
 		table         = {table, 0, 0, 0},
@@ -751,9 +756,6 @@ material_block :: proc "contextless" (m: ^Shading_Material, frame: Projection_Fr
 	}
 	if .Triplanar in m.flags {
 		out.triplanar = {m.projection_scale, m.projection_sharpness, 0, 0}
-		to_local, normal_to_local := Row_Mat4(frame.to_local), Row_Mat4(Mat4(frame.normal_to_local))
-		out.to_local = {to_local[0], to_local[1], to_local[2]}
-		out.normal_to_local = {normal_to_local[0], normal_to_local[1], normal_to_local[2]}
 	}
 	return
 }

@@ -42,6 +42,22 @@ in vec2 v_uv;
 in vec2 v_uv1;
 #endif
 in vec4 v_color;
+#ifdef FLAG_INSTANCE_TINT
+flat in vec3 v_tint;
+flat in vec4 v_emissive;
+#endif
+#ifdef GLASS
+flat in vec3 v_scale;
+#endif
+#ifdef FLAG_TRIPLANAR
+in vec3 v_local;
+flat in vec3 v_frame0;
+flat in vec3 v_frame1;
+flat in vec3 v_frame2;
+flat in vec3 v_back0;
+flat in vec3 v_back1;
+flat in vec3 v_back2;
+#endif
 #if ENTRY >= 3
 flat in uint v_quad;
 #endif
@@ -162,11 +178,12 @@ void transform_uv(vec4 r0, vec4 r1, vec2 raw, vec2 rdx, vec2 rdy, out vec2 uv, o
 	dy = vec2(dot(r0.xy, rdy), dot(r1.xy, rdy));
 }
 
+#ifdef FLAG_TRIPLANAR
+// A world normal in the projection's frame.
 vec3 to_local_n(vec3 n) {
-	return vec3(dot(u_normal_to_local[0].xyz, n), dot(u_normal_to_local[1].xyz, n), dot(u_normal_to_local[2].xyz, n));
+	return vec3(dot(v_frame0, n), dot(v_frame1, n), dot(v_frame2, n));
 }
 
-#ifdef FLAG_TRIPLANAR
 // The fragment's position projected along x, y and z (as (z, y), (x, z),
 // (x, y)), their derivatives and weights (o3d's project_lane).
 vec2 g_proj[3];
@@ -174,9 +191,8 @@ vec2 g_pdx[3];
 vec2 g_pdy[3];
 vec3 g_weights;
 
-void project_lane(vec3 world, vec3 normal) {
-	vec4 w4 = vec4(world, 1.0);
-	vec3 p = vec3(dot(u_to_local[0], w4), dot(u_to_local[1], w4), dot(u_to_local[2], w4)) * u_triplanar.x;
+void project_lane(vec3 normal) {
+	vec3 p = v_local * u_triplanar.x;
 	vec3 dx = dFdx(p);
 	vec3 dy = dFdy(p);
 	g_proj[0] = p.zy;
@@ -238,7 +254,7 @@ vec3 triplanar_normal(sampler2D tex, vec4 r0, vec4 r1, vec2 scale, vec3 n) {
 	vec3 by = vec3(tn1.x + nl.x, tn1.y + nl.z, abs(tn1.z) * nl.y);
 	vec3 bz = vec3(tn2.x + nl.x, tn2.y + nl.y, abs(tn2.z) * nl.z);
 	vec3 b = normalize(bx.zyx * g_weights.x + by.xzy * g_weights.y + bz * g_weights.z);
-	return normalize(u_to_local[0].xyz * b.x + u_to_local[1].xyz * b.y + u_to_local[2].xyz * b.z);
+	return normalize(v_back0 * b.x + v_back1 * b.y + v_back2 * b.z);
 }
 #else
 vec4 read_map(sampler2D tex, vec4 r0, vec4 r1, vec2 raw, vec2 rdx, vec2 rdy) {
@@ -393,7 +409,7 @@ vec2 refraction(vec3 world, vec3 n, float roughness, float thickness, out float 
 	if (rl > 0.0) {
 		ray *= thickness / rl;
 	}
-	ray *= u_scale.xyz;
+	ray *= v_scale;
 	vec4 cp = u_view_proj * vec4(world + ray, 1.0);
 	float w = abs(cp.w) > 1e-6 ? cp.w : 1e-6;
 	lod = log2(max(u_frame.x, 1.0)) * clamp(roughness, 0.0525, 1.0) * clamp(ior * 2.0 - 2.0, 0.0, 1.0);
@@ -715,12 +731,15 @@ vec4 mirror_run_of(vec3 world, vec4 color) {
 // smeared particle's (Sprite_Row.motion).
 vec4 surface(vec4 tint, vec4 smear) {
 	vec3 base = u_color.rgb * linear_rgb(tint.rgb);
+#ifdef FLAG_INSTANCE_TINT
+	base *= v_tint;
+#endif
 	float a = u_color.a * clamp(tint.a, 0.0, 1.0);
 #ifdef FLAG_TRIPLANAR
 #ifdef FLAG_FLAT_SHADING
-	project_lane(v_world, cross(g_dp_dx, g_dp_dy));
+	project_lane(cross(g_dp_dx, g_dp_dy));
 #else
-	project_lane(v_world, v_normal);
+	project_lane(v_normal);
 #endif
 #endif
 	// The mirror's pass leaves out what is behind its plane (after the
@@ -775,6 +794,9 @@ vec4 surface(vec4 tint, vec4 smear) {
 #endif
 #endif
 	vec3 emissive = u_emissive.rgb;
+#ifdef FLAG_INSTANCE_TINT
+	emissive = v_emissive.w > 0.5 ? v_emissive.rgb : emissive;
+#endif
 #ifdef FLAG_EMISSIVE_MAP
 	emissive *= linear_rgb(MAP(emissiveMap, EMISSIVE).rgb);
 #endif

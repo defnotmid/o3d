@@ -92,7 +92,7 @@ make_light_shadow :: proc "contextless" (l: Light, index: int) -> (sh: Shadow) {
 // Up to `MAX_SHADOWS` shadow-casting directional or spot lights among the
 // first `MAX_LIGHTS` in `scene.lights`; the directional ones with no
 // `height` fitted to the receivers `views` see (`fit_shadows`).
-frame_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, views: []Mat4, out: ^[MAX_SHADOWS]Shadow, exp: ^Expanded_Draws = nil) -> int {
+frame_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, views: []Mat4, out: ^[MAX_SHADOWS]Shadow, exp: ^Expanded_Draws) -> int {
 	n := 0
 	fitted: [MAX_SHADOWS]bool
 	for l, i in scene.lights[:min(len(scene.lights), MAX_LIGHTS)] {
@@ -165,9 +165,6 @@ fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_vie
 	if !any_fitted {
 		return
 	}
-	n := len(scene.draws)
-	models := scene.draws.model[:n]
-	geometries := scene.draws.geometry[:n]
 	for m, i in scene_materials(scene) {
 		receives := m.flags & {.Receive_Shadow, .Shadow_Only} != {}
 		if m.shader != 0 {
@@ -178,7 +175,11 @@ fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_vie
 		if !receives && !casts {
 			continue
 		}
-		centre, radius := draw_sphere(geos, geometries[i], models[i], scene_draw_joints(scene, i), scene_draw_morphs(scene, i), exp) or_continue
+		b := exp.bounds[i]
+		if b.radius < 0 {
+			continue
+		}
+		centre, radius := b.centre, b.radius
 		seen: [2]bool
 		if receives {
 			for vp, v in views {
@@ -234,16 +235,13 @@ fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_vie
 // The draws that cast into the map: `.Cast_Shadow`, with geometry (and a
 // compiled shader if they ask for one), their bounding sphere in the
 // light's view; in the order listed.
-shadow_casters :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, sh: ^Shadow, order: ^[dynamic]int, exp: ^Expanded_Draws = nil) {
+shadow_casters :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, sh: ^Shadow, order: ^[dynamic]int, exp: ^Expanded_Draws) {
 	clear(order)
-	n := len(scene.draws)
-	models := scene.draws.model[:n]
-	geometries := scene.draws.geometry[:n]
 	for m, i in scene_materials(scene) {
 		if .Cast_Shadow not_in m.flags || (m.shader != 0 && shader_get(shaders, m.shader) == nil) {
 			continue
 		}
-		if draw_seen(geos, geometries[i], models[i], sh.view_proj, scene_draw_joints(scene, i), scene_draw_morphs(scene, i), exp) {
+		if draw_seen(exp.bounds[i], sh.view_proj) {
 			append(order, i)
 		}
 	}
@@ -252,16 +250,13 @@ shadow_casters :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, sh: 
 // The draws a frame's depth (`Scene.depth`) holds: the opaque ones that can
 // be seen (blended ones let what is behind show; ShaderMaterials with their
 // plain geometry, as shadows draw them).
-depth_draws :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view_proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws = nil) {
+depth_draws :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view_proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws) {
 	clear(order)
-	n := len(scene.draws)
-	models := scene.draws.model[:n]
-	geometries := scene.draws.geometry[:n]
 	for m, i in scene_materials(scene) {
 		if blended(m) || (m.shader != 0 && shader_get(shaders, m.shader) == nil) {
 			continue
 		}
-		if draw_seen(geos, geometries[i], models[i], view_proj, scene_draw_joints(scene, i), scene_draw_morphs(scene, i), exp) {
+		if draw_seen(exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
@@ -285,11 +280,11 @@ mat_scale :: #force_inline proc "contextless" (m: Mat4) -> f32 {
 }
 
 // Whether a draw can be seen through `view_proj`: it has geometry and its
-// bounding sphere (covering its morph deltas and posed joints, and scaled
-// with the draw) is at least partly inside.
-draw_seen :: proc(geos: ^Geometries, id: Geometry_Id, model, view_proj: Mat4, joints: []Mat4 = nil, morphs: []f32 = nil, exp: ^Expanded_Draws = nil) -> bool {
-	centre, radius := draw_sphere(geos, id, model, joints, morphs, exp) or_return
-	return sphere_visible(view_proj, centre, radius)
+// bounds (Expanded_Draws.bounds: over its instances, covering its morph
+// deltas and posed joints, and scaled with each) are at least partly
+// inside.
+draw_seen :: proc "contextless" (b: Draw_Bound, view_proj: Mat4) -> bool {
+	return b.radius >= 0 && sphere_visible(view_proj, b.centre, b.radius)
 }
 
 // A draw's bounds in the world: its geometry's sphere about its origin,

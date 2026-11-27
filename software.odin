@@ -98,8 +98,6 @@ Software :: struct {
 	// The frame's depth per pixel (`Scene.depth`), drawn after them.
 	depth_map:     [dynamic]f32,
 	expanded:      Expanded_Draws,
-	// Per draw: its triplanar projection frame (set for `.Triplanar` ones).
-	frames:        [dynamic]Projection_Frame,
 	// The host's pixels for external textures (by id - 1), as the GPU's
 	// `texture_set_external` binds its textures: `software_set_external`.
 	externals:     [dynamic]Software_External,
@@ -185,7 +183,6 @@ software_destroy :: proc(s: ^Software) {
 		delete(sm)
 	}
 	delete(s.depth_map)
-	delete(s.frames)
 	expanded_draws_destroy(&s.expanded)
 	delete(s.externals)
 	s^ = {}
@@ -238,7 +235,10 @@ Tri :: struct {
 @(private)
 Chunk :: struct {
 	order:        int, // the draw's place in `order`
-	first, count: int,
+	first, count: int, // its triangles
+	// Its instances (indices into the draw's rows), each through all of
+	// those triangles.
+	instance, instances: int,
 	tris:         #soa[dynamic]Tri,
 	values:       [dynamic]f32,
 }
@@ -339,20 +339,15 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 	lights: [MAX_LIGHTS]Shading_Light
 	nl := shading_lights(active.lights[:], &lights)
 	shading_materials(scene_materials(active), &s.materials, textures)
-	transmission_scale(s.materials[:len(active.draws)], active.draws.model[:len(active.draws)])
+	instance_tints(s.materials[:len(active.draws)], &s.expanded)
 	sprite_materials(active, geos, &s.expanded, s.materials[:])
 	// The mirror's view first: its receivers count for the shadows' fit.
 	mv, reflect := mirror_view(active, s.materials[:], geos, view, proj, width, height, &s.expanded)
 	views := [2]Mat4{proj * view, proj * mv.view}
 	shadows: [MAX_SHADOWS]Shadow
 	ns := frame_shadows(active, geos, shaders, views[:1 + int(reflect)], &shadows, &s.expanded)
-	shader_blocks(active, shaders, view, proj, shadows[:ns], &s.blocks)
-	table_grow_non_zero(&s.frames, len(active.draws))
-	for m, i in s.materials[:len(active.draws)] {
-		if .Triplanar in m.flags {
-			s.frames[i] = projection_frame(active.draws[i].material.projection, active.draws[i].model)
-		}
-	}
+	rows := s.expanded.draw_rows[:len(active.draws)]
+	shader_blocks(active, shaders, rows, view, proj, shadows[:ns], &s.blocks)
 	threads := 0
 	if pool != nil {
 		sync.guard(&pool.mutex)
@@ -427,7 +422,7 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 				s.shadow_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, false))
 			}
 			if m.shader != 0 {
-				s.material_blocks[i] = material_block(&m, {}, geo.curve_table)
+				s.material_blocks[i] = material_block(&m, geo.curve_table)
 				continue
 			}
 			if depth {
@@ -437,7 +432,7 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 			if reflect {
 				s.mirror_program_ids[i] = program_get(&s.programs, program_key(&m, skinned, true, shape))
 			}
-			s.material_blocks[i] = material_block(&m, s.frames[i], geo.sprite_table if geo.mode == .Sprites else geo.curve_table)
+			s.material_blocks[i] = material_block(&m, geo.sprite_table if geo.mode == .Sprites else geo.curve_table)
 		}
 		frame_block(&s.frame_block, active.camera, active.camera.position, proj * view, width, height, lights[:nl], shadows[:ns], env, active.fog)
 		if reflect {
@@ -470,7 +465,7 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 		depth_draws(active, geos, shaders, proj * view, &s.order, &s.expanded)
 		opened := opened_camera(active.camera) or_else active.camera
 		ov, op := camera_matrices(opened, width, height)
-		depth_blocks(active, shaders, view, proj, ov, op, width, height, shadows[:ns], &s.depth_blocks)
+		depth_blocks(active, shaders, rows, view, proj, ov, op, width, height, shadows[:ns], &s.depth_blocks)
 		job.view_proj, job.width, job.height, job.depth_only = proj * view, width, height, true
 		job.depth_target, job.own_side, job.depth_blocks = s.depth_map[:width * height], true, &s.depth_blocks
 		job.programs = s.velocity_program_ids[:len(active.draws)]
@@ -492,7 +487,7 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 		// with the mirrored camera, front faces turned, what is behind the
 		// plane clipped, cleared to nothing (the environment shows there).
 		mirror_order(active, geos, shaders, s.materials[:], mv.view, proj, &s.order, &s.expanded)
-		shader_blocks(active, shaders, mv.view, proj, shadows[:ns], &s.mirror_blocks, mv.eye)
+		shader_blocks(active, shaders, rows, mv.view, proj, shadows[:ns], &s.mirror_blocks, mv.eye)
 		reflection := frame_map(&s.reflection_texels, &s.reflection_levels, mv.width, mv.height, mv.levels, 2)
 		n := mv.width * mv.height
 		table_grow_non_zero(&s.mirror_runs, mv.width * mv.height * SAMPLES)
@@ -600,7 +595,9 @@ run_pass :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, job: ^Frame_Job
 	parallel(pool, job.bands, job, draw)
 }
 
-// Splits the drawing order into chunks of at most CHUNK_TRIS triangles.
+// Splits the drawing order into chunks of about CHUNK_TRIS triangles: a
+// large draw's triangles in parts, each part through one instance, or
+// whole, through as many of its instances as fit.
 @(private = "file")
 make_chunks :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, from, to: int) {
 	n := 0
@@ -608,13 +605,22 @@ make_chunks :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, from, to: in
 		di := s.order[oi]
 		geo, _ := geometry_get_any(geos, &s.expanded, scene.draws[di].geometry)
 		tris := int(geo.index_count / 3)
-		for first := 0; first < tris; first += CHUNK_TRIS {
-			if n == len(s.chunks) {
-				append(&s.chunks, Chunk{})
+		instances := int(s.expanded.draw_rows[di].count)
+		if tris == 0 {
+			continue
+		}
+		part := min(tris, CHUNK_TRIS)
+		per := max(CHUNK_TRIS / tris, 1)
+		for k := 0; k < instances; k += per {
+			for first := 0; first < tris; first += part {
+				if n == len(s.chunks) {
+					append(&s.chunks, Chunk{})
+				}
+				c := &s.chunks[n]
+				c.order, c.first, c.count = oi, first, min(part, tris - first)
+				c.instance, c.instances = k, min(per, instances - k)
+				n += 1
 			}
-			c := &s.chunks[n]
-			c.order, c.first, c.count = oi, first, min(CHUNK_TRIS, tris - first)
-			n += 1
 		}
 	}
 	s.chunk_count = n
@@ -773,9 +779,16 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 	}
 	table_grow_non_zero(&w.positions, count)
 	table_grow_non_zero(&w.values, count * nf)
+	// The vertex stage's inputs, the same for each instance: o3d's
+	// variant's attributes and block, or a ShaderMaterial's posed vertices
+	// (its depth pass's now and as at the shutter's opening, its model,
+	// joints and weights then, each as now when it has none).
+	rows := s.expanded.draw_rows[di]
+	instance_rows := slice.reinterpret([]u32, s.expanded.rows[:])
+	attrs: [16]oksl.Attribute
+	vb: [size_of(Draw_Block)]u8 = ---
+	vertex_buffers: [3][]u32
 	if custom != nil {
-		// Posed now and as at the shutter's opening (its model, joints and
-		// weights then, each as now when it has none).
 		opened_joints := joints
 		opened_buf: [MAX_MORPH_TARGETS]Active_Morph = ---
 		opened_active := active
@@ -787,9 +800,8 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 				opened_active = opened_buf[:active_morphs(geo, ow, &opened_buf)]
 			}
 		}
-		depth_vertices(job, w, custom, di, vertices[lo:][:count], lo, skin, joints, opened_joints, active, opened_active, deltas, count)
+		depth_attributes(w, custom, vertices[lo:][:count], lo, skin, joints, opened_joints, active, opened_active, deltas, &attrs)
 	} else if x != nil {
-		attrs: [len(Program_Attribute)]oksl.Attribute
 		for a in Program_Attribute {
 			loc := x.attributes[a]
 			if loc < 0 {
@@ -804,30 +816,28 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 		}
 		weights := scene_draw_morphs(job.scene, di)
 		db: Draw_Block = ---
-		draw_block(&db, job.view_proj * d.model, d.model, geo, weights, s.joint_bases[di])
+		draw_block(&db, job.view_proj, geo, weights, s.joint_bases[di], rows, d.material.projection == .Object)
 		if x.key.entry == .Velocity {
 			// The frame's depth pass: the draw as at the shutter's opening,
 			// through the camera then (as now without motion blur).
 			if job.velocity != nil {
-				model := scene_draw_opened(job.scene, di)
 				opened_weights := scene_draw_opened_morphs(job.scene, di)
-				draw_block_opened(&db, job.opened_view_proj * (model if model != {} else d.model), geo, opened_weights if opened_weights != nil else weights)
+				draw_block_opened(&db, job.opened_view_proj, geo, opened_weights if opened_weights != nil else weights)
 			} else {
-				draw_block_opened(&db, job.view_proj * d.model, geo, weights)
+				draw_block_opened(&db, job.view_proj, geo, weights)
 			}
 		}
-		vb: [size_of(Draw_Block)]u8 = ---
 		block_fill(&x.vertex, {&db, nil}, vb[:])
-		buffers: [2][]u32
 		for b, i in x.vertex_buffers {
 			#partial switch b {
 			case .Morph_Deltas:
-				buffers[i] = slice.reinterpret([]u32, deltas)
+				vertex_buffers[i] = slice.reinterpret([]u32, deltas)
 			case .Skin_Joints:
-				buffers[i] = slice.reinterpret([]u32, s.joint_table[:])
+				vertex_buffers[i] = slice.reinterpret([]u32, s.joint_table[:])
+			case .Instance_Rows:
+				vertex_buffers[i] = instance_rows
 			}
 		}
-		oksl.run_vertex(&x.pipeline.vertex.program, vb[:x.vertex.size], attrs[:], count, w.positions[:], w.values[:], &w.vm, {buffers = buffers[:], first_vertex = int(lo)})
 	} else {
 		src_verts := vertices[lo:][:count]
 		if morphed || skinned {
@@ -845,7 +855,6 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 			}
 			src_verts = w.skinned[:count]
 		}
-		attrs: [16]oksl.Attribute
 		for a in Vertex_Attribute {
 			loc := sh.attributes[a]
 			if loc < 0 {
@@ -854,23 +863,44 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 			row := VERTEX_ATTRIBUTES[a]
 			attrs[loc] = {rawptr(uintptr(&src_verts[0]) + row.offset), size_of(Vertex), .Float2 if row.components == 2 else .Float3}
 		}
-		oksl.run_vertex(&sh.pipeline.vertex.program, block(job.blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm, {first_vertex = int(lo)})
 	}
+	// A ShaderMaterial's one storage buffer: the frame's instance rows.
+	custom_buffers := [1][]u32{instance_rows}
 	side := shadow_side(d.material.side) if job.depth_only && !job.own_side else d.material.side
-	values := raw_data(w.values) // nil with no floats (the shadow map): never read
-	for t := 0; t + 2 < len(indices); t += 3 {
-		v := [3]int{int(indices[t] - lo), int(indices[t + 1] - lo), int(indices[t + 2] - lo)}
-		clip := [3]Vec4{w.positions[v[0]], w.positions[v[1]], w.positions[v[2]]}
-		if clip[0].z <= clip[0].w && clip[1].z <= clip[1].w && clip[2].z <= clip[2].w {
-			emit(c, clip, {values[v[0] * nf:], values[v[1] * nf:], values[v[2] * nf:]}, keep, di, job.width, job.height, side, job.mirrored)
+	bound := s.expanded.bounds[di]
+	for k in c.instance ..< c.instance + c.instances {
+		// An instance wholly outside the pass's view draws nothing.
+		model := instance_model(s.expanded.rows[int(rows.first) + k])
+		if !sphere_visible(job.view_proj, model[3].xyz, bound.local * mat_scale(model)) {
 			continue
 		}
-		corners: [3]Corner = ---
-		for k in 0 ..< 3 {
-			corners[k].c = clip[k]
-			copy(corners[k].v[:nf], w.values[v[k] * nf:][:nf])
+		opts := oksl.Run_Options{first_vertex = int(lo), instance = k}
+		switch {
+		case custom != nil:
+			opts.buffers = custom_buffers[:]
+			oksl.run_vertex(&custom.depth.vertex.program, block(job.depth_blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm, opts)
+		case x != nil:
+			opts.buffers = vertex_buffers[:]
+			oksl.run_vertex(&x.pipeline.vertex.program, vb[:x.vertex.size], attrs[:], count, w.positions[:], w.values[:], &w.vm, opts)
+		case:
+			opts.buffers = custom_buffers[:]
+			oksl.run_vertex(&sh.pipeline.vertex.program, block(job.blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm, opts)
 		}
-		clip_near(c, &corners, nf, keep, di, job.width, job.height, side, job.mirrored)
+		values := raw_data(w.values) // nil with no floats (the shadow map): never read
+		for t := 0; t + 2 < len(indices); t += 3 {
+			v := [3]int{int(indices[t] - lo), int(indices[t + 1] - lo), int(indices[t + 2] - lo)}
+			clip := [3]Vec4{w.positions[v[0]], w.positions[v[1]], w.positions[v[2]]}
+			if clip[0].z <= clip[0].w && clip[1].z <= clip[1].w && clip[2].z <= clip[2].w {
+				emit(c, clip, {values[v[0] * nf:], values[v[1] * nf:], values[v[2] * nf:]}, keep, di, job.width, job.height, side, job.mirrored)
+				continue
+			}
+			corners: [3]Corner = ---
+			for q in 0 ..< 3 {
+				corners[q].c = clip[q]
+				copy(corners[q].v[:nf], w.values[v[q] * nf:][:nf])
+			}
+			clip_near(c, &corners, nf, keep, di, job.width, job.height, side, job.mirrored)
+		}
 	}
 	counts := s.chunk_bands[ci * job.bands:][:job.bands]
 	slice.zero(counts)
@@ -883,12 +913,12 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 	}
 }
 
-// A ShaderMaterial's chunk vertices through its depth pass's vertex stage
-// (Shader.depth): positions now, and where the tap put each at the
-// shutter's opening repacked as the depth band reads it (OPENED_FLOATS),
-// its twins the vertices posed as then.
+// A ShaderMaterial's chunk vertices for its depth pass's vertex stage
+// (Shader.depth): posed now, and as at the shutter's opening for the tap's
+// twins (where the tap puts each then is repacked as the depth band reads
+// it, OPENED_FLOATS).
 @(private = "file")
-depth_vertices :: proc(job: ^Frame_Job, w: ^Worker, sh: ^Shader, di: int, src: []Vertex, lo: u32, skin: []Skin_Vertex, joints, opened_joints: []Mat4, active, opened_active: []Active_Morph, deltas: []Morph_Delta, count: int) {
+depth_attributes :: proc(w: ^Worker, sh: ^Shader, src: []Vertex, lo: u32, skin: []Skin_Vertex, joints, opened_joints: []Mat4, active, opened_active: []Active_Morph, deltas: []Morph_Delta, attrs: ^[16]oksl.Attribute) {
 	pose :: proc(out: ^[dynamic]Vertex, src: []Vertex, lo: u32, skin: []Skin_Vertex, joints: []Mat4, active: []Active_Morph, deltas: []Morph_Delta) -> []Vertex {
 		if len(active) == 0 && len(joints) == 0 {
 			return src
@@ -909,7 +939,6 @@ depth_vertices :: proc(job: ^Frame_Job, w: ^Worker, sh: ^Shader, di: int, src: [
 	}
 	now := pose(&w.skinned, src, lo, skin, joints, active, deltas)
 	then := pose(&w.opened, src, lo, skin, opened_joints, opened_active, deltas)
-	attrs: [16]oksl.Attribute
 	for a in Vertex_Attribute {
 		if loc := sh.depth_attributes[a]; loc >= 0 {
 			row := VERTEX_ATTRIBUTES[a]
@@ -922,7 +951,6 @@ depth_vertices :: proc(job: ^Frame_Job, w: ^Worker, sh: ^Shader, di: int, src: [
 			attrs[loc] = {rawptr(uintptr(&then[0]) + row.offset), size_of(Vertex), .Float3}
 		}
 	}
-	oksl.run_vertex(&sh.depth.vertex.program, block(job.depth_blocks, di, .Vertex), attrs[:], count, w.positions[:], w.values[:], &w.vm, {first_vertex = int(lo)})
 }
 
 // A draw's uniform block for a stage (nil: none).

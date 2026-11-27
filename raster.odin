@@ -305,10 +305,10 @@ quad_values :: proc(s: ^Software, q: ^Quads, nf: int, keep: ^Corner_Floats) {
 			b2 := 1 - b0 - b1
 			iw := max(b0 * t.inv_w[0] + b1 * t.inv_w[1] + b2 * t.inv_w[2], 1e-9)
 			j := qi * 4 + l
-			for f, k in keep.from[:n] {
-				q.values[int(f) * nq * 4 + j] = (vs[k] * b0 + vs[n + k] * b1 + vs[2 * n + k] * b2) / iw
+			for k in keep.smooth[:keep.smooth_count] {
+				q.values[int(keep.from[k]) * nq * 4 + j] = (vs[k] * b0 + vs[n + int(k)] * b1 + vs[2 * n + int(k)] * b2) / iw
 			}
-			for k in keep.flat {
+			for k in keep.flats[:keep.flat_count] {
 				q.values[int(keep.from[k]) * nq * 4 + j] = vs[k] // kept as is: the first corner's
 			}
 			q.depths[j] = dz.z0 + dz.dx * (c.x - dz.x0) + dz.dy * (c.y - dz.y0)

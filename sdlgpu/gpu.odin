@@ -584,6 +584,7 @@ custom_pipeline :: proc(g: ^GPU, shaders: ^o3d.Shaders, id: o3d.Shader_Id, side:
 				stage               = .VERTEX if stage == .Vertex else .FRAGMENT,
 				num_uniform_buffers = 1 if m.block_size > 0 else 0,
 				num_samplers        = u32(m.num_samplers),
+				num_storage_buffers = u32(len(m.storage_buffers)),
 			}
 			shader_code(g, m, &info)
 			made := sdl.CreateGPUShader(g.device, info)
@@ -637,6 +638,7 @@ custom_depth_pipeline :: proc(g: ^GPU, shaders: ^o3d.Shaders, id: o3d.Shader_Id,
 			info := sdl.GPUShaderCreateInfo {
 				stage               = .VERTEX if stage == 0 else .FRAGMENT,
 				num_uniform_buffers = 1 if m.block_size > 0 else 0,
+				num_storage_buffers = u32(len(m.storage_buffers)),
 			}
 			shader_code(g, m, &info)
 			made := sdl.CreateGPUShader(g.device, info)

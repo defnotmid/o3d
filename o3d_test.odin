@@ -218,7 +218,9 @@ test_draw_order_culls :: proc(t: ^testing.T) {
 	view, proj := camera_matrices(scene.camera, 100, 100)
 	order: [dynamic]int
 	defer delete(order)
-	draw_order(&scene, &g, nil, view, proj, &order)
+	exp: Expanded_Draws
+	defer expanded_draws_destroy(&exp)
+	draw_order(expand_draws(&exp, &scene, &g, view, proj, 100, 100), &g, nil, view, proj, &order, &exp)
 	testing.expectf(t, slice_equal(order[:], []int{0, 4, 5}), "order %v", order)
 }
 
@@ -244,7 +246,9 @@ test_draw_order_sorts :: proc(t: ^testing.T) {
 	view, proj := camera_matrices(scene.camera, 100, 100)
 	order: [dynamic]int
 	defer delete(order)
-	snapshot := draw_order(&scene, &g, nil, view, proj, &order)
+	exp: Expanded_Draws
+	defer expanded_draws_destroy(&exp)
+	snapshot := draw_order(expand_draws(&exp, &scene, &g, view, proj, 100, 100), &g, nil, view, proj, &order, &exp)
 
 	want: [dynamic]int
 	defer delete(want)
@@ -327,10 +331,11 @@ test_shader_table :: proc(t: ^testing.T) {
 	_, _, other := shader_find(&shaders, WAVE_VERT, WAVE_FRAG, glsl3 = true)
 	testing.expect(t, !other, "GLSL 3 is another shader")
 	sh := shader_get(&shaders, id)
-	// modelMatrix is declared by the prelude but unused: absent; the
-	// vertex stage reads every attribute.
-	testing.expect_value(t, sh.builtins[.Vertex][.Model_Matrix], -1)
-	testing.expect(t, sh.builtins[.Vertex][.Normal_Matrix] >= 0 && sh.builtins[.Vertex][.Model_View_Matrix] >= 0)
+	// The view matrix is read (modelViewMatrix and normalMatrix are the
+	// instance's through it), the camera's position is not; the vertex
+	// stage reads every attribute.
+	testing.expect(t, sh.builtins[.Vertex][.View_Matrix] >= 0 && sh.builtins[.Vertex][.Instance_Base] >= 0)
+	testing.expect_value(t, sh.builtins[.Vertex][.Camera_Position], -1)
 	testing.expect(t, sh.attributes[.Position] >= 0 && sh.attributes[.Uv] >= 0)
 	testing.expect_value(t, sh.varying_floats, 5)
 
@@ -1198,7 +1203,9 @@ test_fitted_shadow :: proc(t: ^testing.T) {
 		view, proj := camera_matrices(scene.camera, W, W)
 		views := [1]Mat4{proj * view}
 		shadows: [MAX_SHADOWS]Shadow
-		frame_shadows(scene, g, nil, views[:], &shadows)
+		exp: Expanded_Draws
+		defer expanded_draws_destroy(&exp)
+		frame_shadows(expand_draws(&exp, scene, g, view, proj, W, W), g, nil, views[:], &shadows, &exp)
 		return shadows[0]
 	}
 	// Where a point falls in the map, in texels.
@@ -1447,24 +1454,28 @@ test_tube_and_instance_builtins :: proc(t: ^testing.T) {
 
 	view, proj := linalg.MATRIX4F32_IDENTITY, linalg.MATRIX4F32_IDENTITY
 	out := expand_draws(&exp, &scene, &g, view, proj, 64, 64)
-	testing.expect_value(t, len(out.draws), 3)
+	// The tube into the expanded geometry; the instanced draw stays one
+	// draw of its two rows.
+	testing.expect_value(t, len(out.draws), 2)
 	testing.expect(t, out.draws[0].geometry >= DYNAMIC_GEO_BIT)
+	testing.expect_value(t, exp.draw_rows[0], Instance_Range{0, 1})
+	testing.expect_value(t, exp.draw_rows[1], Instance_Range{1, 2})
 
 	blocks: Shader_Blocks
 	defer shader_blocks_destroy(&blocks)
-	shader_blocks(out, &shaders, view, proj, nil, &blocks)
+	shader_blocks(out, &shaders, exp.draw_rows[:2], view, proj, nil, &blocks)
 	sh := shader_get(&shaders, id)
-	color_at, id_at := sh.builtins[.Fragment][.Instance_Color], sh.builtins[.Fragment][.Instance_Id]
-	testing.expect(t, color_at >= 0 && id_at >= 0)
+	base_at := sh.builtins[.Vertex][.Instance_Base]
+	testing.expect(t, base_at >= 0)
+	testing.expect_value(t, (^u32)(&blocks.bytes[int(blocks.at[1][.Vertex]) + int(base_at)])^, 1)
 	want := [2]struct {
 		color: Vec3,
 		id:    f32,
-	}{{{1, 1, 1}, 0}, {{1, 0, 0}, 1}}
+		x:     f32,
+	}{{{1, 1, 1}, 0, 0}, {{1, 0, 0}, 1, 2}}
 	for w, k in want {
-		block := blocks.bytes[blocks.at[1 + k][.Fragment]:]
-		color := (^Vec3)(&block[color_at])^
-		index := (^f32)(&block[id_at])^
-		testing.expectf(t, linalg.length(color - w.color) < 1e-5 && index == w.id, "instance %d: instanceColor %v, instanceId %v", k, color, index)
+		r := exp.rows[1 + k]
+		testing.expectf(t, linalg.length(r.tint.rgb - w.color) < 1e-5 && r.tint.w == w.id && r.model[3].x == w.x, "instance %d: instanceColor %v, instanceId %v, at %v", k, r.tint.rgb, r.tint.w, r.model[3].xyz)
 	}
 }
 
@@ -2672,7 +2683,9 @@ test_transmission :: proc(t: ^testing.T) {
 	_ = frame(&s, &scene, &g, true, clear_glass)
 	scene.draws.material[0], scene.draws.material[1] = scene.draws.material[1], scene.draws.material[0]
 	view, proj := camera_matrices(scene.camera, W, W)
-	snapshot := draw_order(&scene, &g, nil, view, proj, &order)
+	exp: Expanded_Draws
+	defer expanded_draws_destroy(&exp)
+	snapshot := draw_order(expand_draws(&exp, &scene, &g, view, proj, W, W), &g, nil, view, proj, &order, &exp)
 	testing.expectf(t, snapshot == 1 && len(order) == 2 && order[0] == 1 && order[1] == 0, "opaque first, then transmissive: %v at %d", order, snapshot)
 }
 
@@ -2772,10 +2785,13 @@ test_reflector :: proc(t: ^testing.T) {
 	defer delete(materials)
 	shading_materials(scene_materials(&scene), &materials)
 	scene.reflector = floor
-	_, ok := mirror_view(&scene, materials[:], &g, view, proj, W, H)
+	exp: Expanded_Draws
+	defer expanded_draws_destroy(&exp)
+	active := expand_draws(&exp, &scene, &g, view, proj, W, H)
+	_, ok := mirror_view(active, materials[:], &g, view, proj, W, H, &exp)
 	testing.expect(t, ok, "in front of the mirror")
 	scene.reflector.point = {0, 3, 0}
-	_, ok = mirror_view(&scene, materials[:], &g, view, proj, W, H)
+	_, ok = mirror_view(active, materials[:], &g, view, proj, W, H, &exp)
 	testing.expect(t, !ok, "behind it")
 }
 
