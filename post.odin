@@ -50,6 +50,16 @@ Post_Job :: struct {
 	workers:       []Post_Worker,
 }
 
+// Builds the shared Post_Block for the `.Output` tone-mapping pass.
+post_output_block :: proc "contextless" (width, height: int, tone_mapping: Tone_Mapping, tone_exposure, bloom_gain: f32) -> Post_Block {
+	return {
+		tone           = {f32(tone_mapping), tone_exposure if tone_exposure > 0 else 1, 0, 0},
+		frame          = {f32(width), f32(height), 0, 0},
+		bloom          = {0, 0, bloom_gain, 0},
+		linear_sampler = SAMPLER_FRAME,
+	}
+}
+
 // Post pass `pass` over `width x height` into `targets` (one per output
 // location, `width x height` texels each), reading `maps` (one not given
 // reads 0), its block from `block`. `workers` grows to one per thread.

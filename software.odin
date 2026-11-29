@@ -558,12 +558,7 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 	if focus, blurred := focus_of(active.camera, height); blurred {
 		depth_of_field(s, frame, focus, active.camera, active.tone_mapping, active.tone_mapping_exposure, bloom, pool)
 	} else {
-		exposure := active.tone_mapping_exposure
-		block := Post_Block {
-			tone  = {f32(active.tone_mapping), exposure if exposure > 0 else 1, f32(width), f32(height)},
-			frame = {f32(width), f32(height), 0, 0},
-			bloom = {0, 0, bloom.gain, 0},
-		}
+		block := post_output_block(width, height, active.tone_mapping, active.tone_mapping_exposure, bloom.gain)
 		maps := #partial Post_Images{.Light = oksl.channel_image(frame, width, height), .Bloom = oksl.channel_image(bloom.glow, bloom.width, bloom.height)}
 		post_run_pixels(&s.programs, &s.post_workers, .Output, &block, maps, s.pixels, width, height, pool)
 	}
@@ -779,7 +774,7 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 		}
 	}
 	// A masked draw its opacity leaves wholly cut draws no depth.
-	masked_out := job.depth_only && .Alpha_Mask in m.flags && m.flags & {.Color_Map, .Alpha_Map} == {} && m.opacity < m.alpha_cutoff
+	masked_out := job.depth_only && alpha_masked_out(m)
 	if sh == nil && custom == nil && x == nil || masked_out {
 		slice.zero(s.chunk_bands[ci * job.bands:][:job.bands])
 		return

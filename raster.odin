@@ -685,10 +685,8 @@ software_depth_image :: proc(s: ^Software, far: f32, out: []f16) {
 	c := s.camera
 	near := c.near if c.near > 0 else 0.1
 	cam_far := c.far if c.far > near else near * 1e4
-	// Its one texture, the frame's depth (handle 0 of its own table).
+	// Its one texture, the frame's depth (handle 0 of its own table), and inline push block.
 	params := Depth_Image_Block{params = {near, cam_far, far, 1 if c.orthographic else 0}, frame = {f32(s.width), f32(s.height), 0, 0}, depth_map = 0, depth_sampler = SAMPLER_NEAREST}
-	span, push := pass_span(&params)
-	spans := [1]oksl.Gpu_Span{span}
 	depth := [1]oksl.Channel_Image{oksl.channel_image(s.depth_map[:n], s.width, s.height)}
 	if len(s.workers) == 0 {
 		table_grow(&s.workers, 1)
@@ -698,7 +696,7 @@ software_depth_image :: proc(s: ^Software, far: f32, out: []f16) {
 		rows := min(STAGE_ROWS, s.height - y0)
 		table_grow_non_zero(&w.rows[0], s.width * rows)
 		targets := [1][][4]f32{w.rows[0][:s.width * rows]}
-		oksl.run_targets(&x.pipeline.fragment.program, mem.ptr_to_bytes(&push), s.width, s.height, targets[:], &w.vm, {y = y0, w = s.width, h = rows, region_targets = true, spans = spans[:], textures = depth[:], samplers = oksl.OPLAT_SAMPLERS[:]})
+		oksl.run_targets(&x.pipeline.fragment.program, mem.ptr_to_bytes(&params), s.width, s.height, targets[:], &w.vm, {y = y0, w = s.width, h = rows, region_targets = true, textures = depth[:], samplers = oksl.OPLAT_SAMPLERS[:]})
 		for v, i in w.rows[0][:s.width * rows] {
 			o := (y0 * s.width + i) * 4
 			out[o], out[o + 1], out[o + 2], out[o + 3] = f16(v.r), f16(v.g), f16(v.b), f16(v.a)

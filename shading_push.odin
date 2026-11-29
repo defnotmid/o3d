@@ -1,12 +1,12 @@
 package o3d
 
 // o3d's own shading in oplat gpu/'s push-block form (oksl's Layout.Oplat):
-// shaders/push/, which the software renderer runs, and which the oplat
-// renderer will compile to SPIR-V and MSL. A draw's push block holds only
-// the GPU addresses of what it reads (Push): its geometry's vertices from
-// its first one, the frame's tables, and its blocks (Draw_Block,
-// Material_Block, Frame_Block). The blocks hold the textures' and
-// samplers' handles, read at constant indices.
+// shaders/push/, which the software renderer runs on the CPU and oplatgpu
+// compiles to SPIR-V and MSL for Vulkan 1.3 and Metal 3. A draw's push block
+// holds only the GPU addresses of what it reads (Push): its geometry's vertices
+// from its first one, the frame's tables, and its blocks (Draw_Block,
+// Material_Block, Frame_Block). The blocks hold the textures' and samplers'
+// handles, read at constant indices.
 //
 // The shaders' struct declarations are written from the Odin structs
 // (`write_structs`), so the layouts have one source; each one compiled is
@@ -87,17 +87,22 @@ write_structs :: proc(b: ^strings.Builder) {
 }
 
 @(private = "file")
+write_struct_fields :: proc(b: ^strings.Builder, t: typeid) {
+	for f in reflect.struct_fields_zipped(t) {
+		name, count := push_glsl_type(f.type)
+		if count > 0 {
+			fmt.sbprintf(b, "\t%s %s[%d];\n", name, f.name, count)
+		} else {
+			fmt.sbprintf(b, "\t%s %s;\n", name, f.name)
+		}
+	}
+}
+
+@(private = "file")
 write_struct_decls :: proc(b: ^strings.Builder, types: []typeid) {
 	for t in types {
 		fmt.sbprintf(b, "struct %v {{\n", t)
-		for f in reflect.struct_fields_zipped(t) {
-			name, count := push_glsl_type(f.type)
-			if count > 0 {
-				fmt.sbprintf(b, "\t%s %s[%d];\n", name, f.name, count)
-			} else {
-				fmt.sbprintf(b, "\t%s %s;\n", name, f.name)
-			}
-		}
+		write_struct_fields(b, t)
 		strings.write_string(b, "};\n")
 	}
 }
@@ -163,23 +168,54 @@ vector_name :: proc(kind: string, n: int) -> string {
 	return fmt.tprintf("%s%d", kind, n)
 }
 
-// Whether oksl laid out the push block (`push`'s) and every struct
-// (`types`) as Odin does: each field's offset and each struct's size. What
-// differs, in `bad`.
 @(private = "file")
+oksl_push_kind :: proc(field: ^runtime.Type_Info) -> oksl.Push_Field_Kind {
+	switch field.id {
+	case Gpu_Texture, Gpu_Texture_Array:
+		return .Texture
+	case Gpu_Sampler:
+		return .Sampler
+	case u64:
+		return .Pointer
+	}
+	return .Value
+}
+
+@(private = "file")
+oksl_type_size :: proc(t: oksl.Type, structs: []oksl.Buffer_Struct_Info) -> int {
+	count := int(t.array) if t.array > 0 else 1
+	elem: int
+	if oksl.is_handle(t) {
+		elem = 4
+	} else if t.cols > 1 {
+		elem = 4 * int(t.rows) * int(t.cols)
+	} else if t.base == .Struct {
+		if int(t.strukt) < 0 || int(t.strukt) >= len(structs) {
+			return -1
+		}
+		elem = structs[t.strukt].size
+	} else {
+		elem = 4 * int(t.rows)
+	}
+	return elem * count
+}
+
+// Whether oksl laid out the push block (`push`'s) and every struct
+// (`types`) as Odin does: each field's offset, size, and push kind, and
+// each struct's size. What differs, in `bad`.
 push_check :: proc(m: ^oksl.Module, push: typeid, types: []typeid, bad: ^strings.Builder) {
 	if m.push.size != type_info_of(push).size {
 		fmt.sbprintf(bad, "a push block of %d bytes, %d in %v\n", m.push.size, type_info_of(push).size, push)
 	}
 	for f in m.push.fields {
-		offset, found := -1, false
+		offset, fsize, kind, found := -1, -1, oksl.Push_Field_Kind.Value, false
 		for g in reflect.struct_fields_zipped(push) {
 			if g.name == f.name {
-				offset, found = int(g.offset), true
+				offset, fsize, kind, found = int(g.offset), g.type.size, oksl_push_kind(g.type), true
 			}
 		}
-		if !found || offset != f.offset {
-			fmt.sbprintf(bad, "push %s: at %d in the shader, %d in %v\n", f.name, f.offset, offset, push)
+		if !found || offset != f.offset || fsize != f.size || kind != f.kind {
+			fmt.sbprintf(bad, "push %s: offset %d (%d B, %v) in the shader, offset %d (%d B, %v) in %v\n", f.name, f.offset, f.size, f.kind, offset, fsize, kind, push)
 		}
 	}
 	for s in m.structs {
@@ -191,9 +227,13 @@ push_check :: proc(m: ^oksl.Module, push: typeid, types: []typeid, bad: ^strings
 				fmt.sbprintf(bad, "%s: %d bytes in the shader, %d in Odin\n", s.name, s.size, type_info_of(t).size)
 			}
 			fields := reflect.struct_fields_zipped(t)
+			if len(s.fields) != len(fields) {
+				fmt.sbprintf(bad, "%s: %d fields in the shader, %d in Odin\n", s.name, len(s.fields), len(fields))
+			}
 			for f, i in s.fields {
-				if i >= len(fields) || fields[i].name != f.name || int(fields[i].offset) != f.offset {
-					fmt.sbprintf(bad, "%s.%s: at %d in the shader\n", s.name, f.name, f.offset)
+				fsize := oksl_type_size(f.type, m.structs)
+				if i >= len(fields) || fields[i].name != f.name || int(fields[i].offset) != f.offset || fields[i].type.size != fsize {
+					fmt.sbprintf(bad, "%s.%s: offset %d (%d B) in the shader\n", s.name, f.name, f.offset, fsize)
 				}
 			}
 		}
@@ -202,12 +242,12 @@ push_check :: proc(m: ^oksl.Module, push: typeid, types: []typeid, bad: ^strings
 
 // A variant in the push-block form (Programs.push).
 @(private)
-program_compile_push :: proc(key: Program_Key) -> (x: Program) {
+program_compile_push :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Program) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	x.key = key
 	vp, fp := vertex_prelude(key, true), fragment_prelude(key, true)
 	fragment := DEPTH_PUSH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_PUSH_GLSL
-	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_PUSH_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat, no_spirv = true, no_msl = true})
+	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_PUSH_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
 	if !ok {
 		x.errors = strings.clone(oksl.format_errors(errors, context.temp_allocator))
 		oksl.destroy_pipeline(p)
@@ -227,7 +267,8 @@ program_compile_push :: proc(key: Program_Key) -> (x: Program) {
 }
 
 // A fullscreen pass's push block (shaders/push's O3d_Pass): its block's
-// address (Background_Block, Far_Block, Depth_Image_Block or Post_Block).
+// address (Background_Block, Far_Block or Post_Block; Depth_Image passes
+// Depth_Image_Block inline).
 Pass_Push :: struct {
 	block: u64,
 }
@@ -247,26 +288,36 @@ FULLSCREEN_PUSH_GLSL :: #load("shaders/push/fullscreen.vert", string)
 // A pass in the push-block form (Programs.push): its block's struct and
 // push block, and Post_Block's maps' indices (MAP_<NAME>).
 @(private)
-pass_compile_push :: proc(pass: Pass, constants: string) -> (pl: ^oksl.Pipeline, errors: string) {
+pass_compile_push :: proc(pass: Pass, constants: string, formats: Shader_Formats) -> (pl: ^oksl.Pipeline, errors: string) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	source, block := PASS_PUSH_SOURCES[pass], pass_block(pass)
 	if pass in POST_PASSES {
 		source = POST_PUSH_GLSL
 	}
-	types := [1]typeid{block}
 	decls := strings.builder_make(context.temp_allocator)
-	write_struct_decls(&decls, types[:])
-	fmt.sbprintf(&decls, "push O3d_Pass {{\n\treadonly %v* block;\n}};\n", block)
-	for k in Pass_Map {
-		fmt.sbprintf(&decls, "#define MAP_%s %d\n", strings.to_upper(reflect.enum_string(k), context.temp_allocator), int(k))
+	inline_push := pass == .Depth_Image
+	push_type: typeid = typeid_of(Depth_Image_Block) if inline_push else typeid_of(Pass_Push)
+	types: []typeid
+	type_buf := [1]typeid{block}
+	if inline_push {
+		strings.write_string(&decls, "push O3d_Depth_Image {\n")
+		write_struct_fields(&decls, block)
+		strings.write_string(&decls, "};\n")
+	} else {
+		types = type_buf[:]
+		write_struct_decls(&decls, types)
+		fmt.sbprintf(&decls, "push O3d_Pass {{\n\treadonly %v* block;\n}};\n", block)
+		for k in Pass_Map {
+			fmt.sbprintf(&decls, "#define MAP_%s %d\n", strings.to_upper(reflect.enum_string(k), context.temp_allocator), int(k))
+		}
 	}
 	vp := strings.concatenate({O3D_COMMON, strings.to_string(decls)}, context.temp_allocator)
 	fp := strings.concatenate({constants, strings.to_string(decls)}, context.temp_allocator)
-	p, errs, ok := oksl.compile_pipeline({vertex = FULLSCREEN_PUSH_GLSL, fragment = source, vertex_prelude = vp, fragment_prelude = fp}, {layout = .Oplat, no_spirv = true, no_msl = true})
+	p, errs, ok := oksl.compile_pipeline({vertex = FULLSCREEN_PUSH_GLSL, fragment = source, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
 	bad := strings.builder_make(context.temp_allocator)
 	if ok {
-		push_check(p.vertex, Pass_Push, types[:], &bad)
-		push_check(p.fragment, Pass_Push, types[:], &bad)
+		push_check(p.vertex, push_type, types, &bad)
+		push_check(p.fragment, push_type, types, &bad)
 	} else {
 		strings.write_string(&bad, oksl.format_errors(errs, context.temp_allocator))
 	}

@@ -57,19 +57,39 @@ motion_params :: proc "contextless" (c: Camera, height: int) -> Motion_Blur {
 	return {max_blur = (c.max_blur if c.max_blur > 0 else MOTION_MAX_BLUR) * f32(height), depth_scale = MOTION_DEPTH_SCALE}
 }
 
+// A frame's motion-blur chain parameters and base Post_Block for `width x height`.
+Motion_Chain :: struct {
+	tile:           int,
+	tiles_w, tiles_h: int,
+	block:          Post_Block,
+}
+
+// Computes the motion tile dimensions and shared Post_Block for `width x height` and `params`.
+motion_chain :: proc "contextless" (width, height: int, params: Motion_Blur) -> Motion_Chain {
+	tile := max(int(math.ceil(params.max_blur)), 1)
+	tiles_w, tiles_h := (width + tile - 1) / tile, (height + tile - 1) / tile
+	return {
+		tile    = tile,
+		tiles_w = tiles_w,
+		tiles_h = tiles_h,
+		block = {
+			frame          = {f32(width), f32(height), 0, 0},
+			motion         = {max(params.max_blur, 0), params.depth_scale if params.depth_scale > 0 else MOTION_DEPTH_SCALE, f32(tile), 0},
+			motion_size    = {0, 0, f32(tiles_w), f32(tiles_h)},
+			linear_sampler = SAMPLER_FRAME,
+		},
+	}
+}
+
 // `color` (premultiplied light, rows from the top) blurred along `velocity`
 // into `out` (not `color`), each `width x height`, `nearness` ordering what
 // overlaps; `pool` shares the rows. post.frag's motion passes, as the GPU's
 // `record_motion_blur`.
 motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32, pool: ^thread.Pool = nil) {
 	t.programs.push = true
-	tile := max(int(math.ceil(params.max_blur)), 1)
-	tiles_w, tiles_h := (width + tile - 1) / tile, (height + tile - 1) / tile
-	block := Post_Block {
-		frame       = {f32(width), f32(height), 0, 0},
-		motion      = {max(params.max_blur, 0), params.depth_scale if params.depth_scale > 0 else MOTION_DEPTH_SCALE, f32(tile), 0},
-		motion_size = {0, 0, f32(tiles_w), f32(tiles_h)},
-	}
+	mc := motion_chain(width, height, params)
+	block := mc.block
+	tiles_w, tiles_h := mc.tiles_w, mc.tiles_h
 	table_grow_non_zero(&t.rows, tiles_w * height)
 	table_grow_non_zero(&t.tiles, tiles_w * tiles_h)
 	table_grow_non_zero(&t.around, tiles_w * tiles_h)

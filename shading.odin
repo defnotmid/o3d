@@ -304,8 +304,8 @@ Programs :: struct {
 	// The GPU code each program is compiled to (Shaders.formats): the GPU
 	// renderer's one, none for the software renderer's.
 	formats: Shader_Formats,
-	// The variants in the push-block form (shading_push.odin): the
-	// software renderer's.
+	// The variants in the push-block form (shading_push.odin): shared by
+	// o3d/oplatgpu and the software renderer.
 	push:    bool,
 	list:   [dynamic]Program,
 	keys:   map[Program_Key]i32,
@@ -378,7 +378,7 @@ program_get :: proc(p: ^Programs, key: Program_Key) -> i32 {
 	if found, ok := p.keys[key]; ok {
 		return found if p.list[found].pipeline != nil else -1
 	}
-	x := program_compile_push(key) if p.push else program_compile(key, p.formats)
+	x := program_compile_push(key, p.formats) if p.push else program_compile(key, p.formats)
 	if x.pipeline == nil {
 		fmt.eprintfln("o3d: shader variant %v failed:\n%s", key, x.errors)
 	}
@@ -728,14 +728,20 @@ fragment_prelude :: proc(key: Program_Key, push: bool) -> string {
 
 // ---- the blocks -------------------------------------------------------------------------
 
+// Whether an alpha-masked material with no opacity/color map is discarded
+// completely by its scalar opacity alone (and thus draws no depth).
+alpha_masked_out :: #force_inline proc "contextless" (m: ^Shading_Material) -> bool {
+	return .Alpha_Mask in m.flags && m.flags & {.Color_Map, .Alpha_Map} == {} && m.opacity < m.alpha_cutoff
+}
+
 // The vertex stage's block for a draw: `mvp` and `model`, its active morph
 // targets (`weights`), and where a skinned draw's joints are in the frame's
 // joint table (`skin`: now and at the shutter's opening).
 draw_block :: proc "contextless" (out: ^Draw_Block, view_proj: Mat4, geo: Geometry, weights: []f32, skin: [2]u32, rows: Instance_Range, object_frame := false) {
+	out^ = {}
 	out.view_proj = view_proj
 	morphs: [MAX_MORPH_TARGETS]Active_Morph
 	n := active_morphs(geo, weights, &morphs)
-	out.morph_bases, out.morph_weights = {}, {}
 	for i in 0 ..< n {
 		out.morph_bases[i >> 2][i & 3] = morphs[i].base
 		out.morph_weights[i >> 2][i & 3] = morphs[i].weight
@@ -1022,7 +1028,7 @@ pass_get :: proc(p: ^Programs, pass: Pass) -> ^Pass_Program {
 			fmt.sbprintf(&b, "#define PASS_%s 1\n", strings.to_upper(reflect.enum_string(pass), context.temp_allocator))
 		}
 		if p.push {
-			x.pipeline, x.errors = pass_compile_push(pass, strings.to_string(b))
+			x.pipeline, x.errors = pass_compile_push(pass, strings.to_string(b), p.formats)
 			if x.pipeline == nil {
 				fmt.eprintfln("o3d: the %v pass failed:\n%s", pass, x.errors)
 				return nil

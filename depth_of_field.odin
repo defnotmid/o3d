@@ -28,6 +28,39 @@ focus_tables_destroy :: proc(t: ^Focus_Tables) {
 	delete(t.half_keys)
 }
 
+// Focus tile and half-resolution dimensions for a `width x height` frame.
+focus_sizes :: proc "contextless" (width, height: int) -> (tiles_w, tiles_h, half_w, half_h: int) {
+	return (width + FOCUS_TILE - 1) / FOCUS_TILE, (height + FOCUS_TILE - 1) / FOCUS_TILE, (width + 1) / 2, (height + 1) / 2
+}
+
+// A frame's depth-of-field chain sizes and shared Post_Block.
+Focus_Chain :: struct {
+	tiles_w, tiles_h: int,
+	half_w, half_h:   int,
+	block:            Post_Block,
+}
+
+// Computes the depth-of-field pass dimensions and Post_Block for `width x height`.
+focus_chain :: proc "contextless" (width, height: int, f: Focus, camera: Camera, tone_mapping: Tone_Mapping, tone_exposure, bloom_gain: f32) -> Focus_Chain {
+	tiles_w, tiles_h, half_w, half_h := focus_sizes(width, height)
+	near := camera.near if camera.near > 0 else 0.1
+	far := camera.far if camera.far > near else near * 1e4
+	return {
+		tiles_w = tiles_w,
+		tiles_h = tiles_h,
+		half_w  = half_w,
+		half_h  = half_h,
+		block = {
+			tone           = {f32(tone_mapping), tone_exposure if tone_exposure > 0 else 1, 0, 0},
+			lens           = {f.focus, f.blur, f.max_blur, math.ceil(f.max_blur / FOCUS_TILE)},
+			camera         = {near, far, 1 if camera.orthographic else 0, 0},
+			frame          = {f32(width), f32(height), f32(tiles_w), f32(tiles_h)},
+			bloom          = {0, 0, bloom_gain, 0},
+			linear_sampler = SAMPLER_FRAME,
+		},
+	}
+}
+
 // The frame's pixels from its light (`frame`: `s.frame`, or that blurred
 // along its motion) and depth (`s.depth_map`), blurred by `f`, the bloom
 // added, tone mapped and encoded: post.frag's focus passes, as the GPU's.
@@ -35,17 +68,9 @@ focus_tables_destroy :: proc(t: ^Focus_Tables) {
 depth_of_field :: proc(s: ^Software, frame: [][4]f32, f: Focus, camera: Camera, tone_mapping: Tone_Mapping, tone_exposure: f32, bloom: Bloom_Output, pool: ^thread.Pool) {
 	w, h := s.width, s.height
 	n := w * h
-	tiles_w, tiles_h := (w + FOCUS_TILE - 1) / FOCUS_TILE, (h + FOCUS_TILE - 1) / FOCUS_TILE
-	half_w, half_h := (w + 1) / 2, (h + 1) / 2
-	near := camera.near if camera.near > 0 else 0.1
-	far := camera.far if camera.far > near else near * 1e4
-	block := Post_Block {
-		tone   = {f32(tone_mapping), tone_exposure if tone_exposure > 0 else 1, 0, 0},
-		lens   = {f.focus, f.blur, f.max_blur, math.ceil(f.max_blur / FOCUS_TILE)},
-		camera = {near, far, 1 if camera.orthographic else 0, 0},
-		frame  = {f32(w), f32(h), f32(tiles_w), f32(tiles_h)},
-		bloom  = {0, 0, bloom.gain, 0},
-	}
+	fc := focus_chain(w, h, f, camera, tone_mapping, tone_exposure, bloom.gain)
+	tiles_w, tiles_h, half_w, half_h := fc.tiles_w, fc.tiles_h, fc.half_w, fc.half_h
+	block := fc.block
 	t := &s.focus
 	table_grow_non_zero(&t.rows, tiles_w * h)
 	table_grow_non_zero(&t.tiles, tiles_w * tiles_h)

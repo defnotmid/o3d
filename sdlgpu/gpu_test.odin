@@ -7,6 +7,8 @@ import "core:testing"
 
 import sdl "vendor:sdl3"
 
+import parity "../parity"
+
 // A device for a GPU test. Without one the test fails, so the GPU is never
 // silently left unchecked, unless O3D_NO_GPU is set (CI without a GPU, or
 // macOS, whose Metal driver needs the main thread the test runner does not
@@ -27,7 +29,7 @@ test_gpu :: proc(t: ^testing.T, g: ^GPU, retired: ^Retired = nil) -> bool {
 @(private = "file")
 expect_parity :: proc(t: ^testing.T, name: string) {
 	index := -1
-	for c, i in PARITY_CASES {
+	for c, i in parity.PARITY_CASES {
 		if c.name == name {
 			index = i
 		}
@@ -40,7 +42,7 @@ expect_parity :: proc(t: ^testing.T, name: string) {
 		return
 	}
 	defer destroy(&g)
-	psnr, gpu_px, cpu_px, err := parity_check(&g, PARITY_CASES[index])
+	psnr, gpu_px, cpu_px, err := parity_check(&g, parity.PARITY_CASES[index])
 	defer delete(gpu_px)
 	defer delete(cpu_px)
 	testing.expectf(t, err == "", "%s", err)
@@ -225,7 +227,7 @@ test_gpu_reused_across_tables :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(&g)
-	for c in PARITY_CASES {
+	for c in parity.PARITY_CASES {
 		psnr, gpu_px, cpu_px, err := parity_check(&g, c)
 		delete(gpu_px)
 		delete(cpu_px)

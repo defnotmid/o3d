@@ -86,32 +86,64 @@ Bloom_Output :: struct {
 	gain:          f32,
 }
 
+// One pass in a frame's bloom chain. `src` and `dst` index the chain's level
+// table (`-2` reads the input light, `-1` reads/writes the scratch `across` target).
+Bloom_Step :: struct {
+	pass:          Pass,
+	width, height: int,
+	src, dst:      int,
+	block:         Post_Block,
+}
+
+// Builds the sequence of bloom passes and their Post_Blocks for a `width x height` frame.
+bloom_steps :: proc "contextless" (c: Bloom_Chain, width, height: int, out: ^[BLOOM_MAX_LEVELS + 2]Bloom_Step) -> int {
+	block := Post_Block {
+		frame          = {f32(width), f32(height), 0, 0},
+		bloom          = {c.threshold, c.sigma, 0, 0},
+		linear_sampler = SAMPLER_FRAME,
+	}
+	w, h := bloom_level_size(width, height, 0)
+	out[0] = {pass = .Bloom_Bright, width = w, height = h, src = -2, dst = 0, block = block}
+	n := 1
+	for k in 1 ..< c.levels {
+		w, h = bloom_level_size(width, height, k)
+		block.bloom_size = {0, 0, f32(w), f32(h)}
+		out[n] = {pass = .Bloom_Down, width = w, height = h, src = k - 1, dst = k, block = block}
+		n += 1
+	}
+	last := c.levels - 1
+	block.bloom_size = {1, 0, f32(w), f32(h)}
+	out[n] = {pass = .Bloom_Blur, width = w, height = h, src = last, dst = -1, block = block}
+	n += 1
+	block.bloom_size = {0, 1, f32(w), f32(h)}
+	out[n] = {pass = .Bloom_Blur, width = w, height = h, src = -1, dst = last, block = block}
+	n += 1
+	return n
+}
+
 // The chain over `frame` (`width x height` light): post.frag's bloom passes,
 // as the GPU's `record_bloom`.
 bloom_run :: proc(t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, height: int, programs: ^Programs, workers: ^[dynamic]Post_Worker, pool: ^thread.Pool) -> Bloom_Output {
-	block := Post_Block {
-		frame = {f32(width), f32(height), 0, 0},
-		bloom = {c.threshold, c.sigma, 0, 0},
+	steps: [BLOOM_MAX_LEVELS + 2]Bloom_Step
+	n := bloom_steps(c, width, height, &steps)
+	last_w, last_h := 0, 0
+	for &s in steps[:n] {
+		dst_buf: ^[dynamic][4]f32 = &t.across if s.dst == -1 else &t.levels[s.dst]
+		table_grow_non_zero(dst_buf, s.width * s.height)
+		out := [1][][4]f32{dst_buf[:s.width * s.height]}
+		maps: Post_Images
+		if s.pass == .Bloom_Bright {
+			maps[.Light] = oksl.channel_image(frame[:width * height], width, height)
+		} else {
+			prev_w, prev_h := s.width, s.height
+			if s.pass == .Bloom_Down {
+				prev_w, prev_h = bloom_level_size(width, height, s.src)
+			}
+			src_buf := t.across[:] if s.src == -1 else t.levels[s.src][:]
+			maps[.Bloom] = oksl.channel_image(src_buf[:prev_w * prev_h], prev_w, prev_h)
+		}
+		post_run(programs, workers, s.pass, &s.block, maps, out[:], s.width, s.height, pool)
+		last_w, last_h = s.width, s.height
 	}
-	w, h := bloom_level_size(width, height, 0)
-	table_grow_non_zero(&t.levels[0], w * h)
-	out := [1][][4]f32{t.levels[0][:w * h]}
-	post_run(programs, workers, .Bloom_Bright, &block, #partial {.Light = oksl.channel_image(frame[:width * height], width, height)}, out[:], w, h, pool)
-	for k in 1 ..< c.levels {
-		from := oksl.channel_image(t.levels[k - 1][:w * h], w, h)
-		w, h = bloom_level_size(width, height, k)
-		table_grow_non_zero(&t.levels[k], w * h)
-		block.bloom_size = {0, 0, f32(w), f32(h)}
-		out = {t.levels[k][:w * h]}
-		post_run(programs, workers, .Bloom_Down, &block, #partial {.Bloom = from}, out[:], w, h, pool)
-	}
-	last := t.levels[c.levels - 1][:w * h]
-	table_grow_non_zero(&t.across, w * h)
-	block.bloom_size = {1, 0, f32(w), f32(h)}
-	out = {t.across[:w * h]}
-	post_run(programs, workers, .Bloom_Blur, &block, #partial {.Bloom = oksl.channel_image(last, w, h)}, out[:], w, h, pool)
-	block.bloom_size = {0, 1, f32(w), f32(h)}
-	out = {last}
-	post_run(programs, workers, .Bloom_Blur, &block, #partial {.Bloom = oksl.channel_image(t.across[:w * h], w, h)}, out[:], w, h, pool)
-	return {last, w, h, c.gain}
+	return {t.levels[c.levels - 1][:last_w * last_h], last_w, last_h, c.gain}
 }

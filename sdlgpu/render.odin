@@ -1169,6 +1169,24 @@ read_depth_image :: proc(g: ^GPU, tex: ^sdl.GPUTexture, width, height: u32, allo
 	return slice.reinterpret([]f16, bytes), nil
 }
 
+// Downloads the resolved linear RGBA16F light target's `width x height`
+// top-left texels (captured before post/output passes) as `[4]f32`.
+// Exposed for `tools/gpu_check -light` parity debugging.
+read_light :: proc(g: ^GPU, width, height: u32, allocator := context.allocator) -> (light: [][4]f32, err: o3d.Error) {
+	tex := g.resolved if g.samples != ._1 else g.color
+	if tex == nil || width == 0 || height == 0 || width > g.capacity.x || height > g.capacity.y {
+		return nil, .Not_Prepared
+	}
+	bytes := download(g, tex, width, height, size_of([4]f16)) or_return
+	defer delete(bytes)
+	halves := slice.reinterpret([][4]f16, bytes)
+	light = make([][4]f32, len(halves), allocator)
+	for h, i in halves {
+		light[i] = {f32(h[0]), f32(h[1]), f32(h[2]), f32(h[3])}
+	}
+	return light, nil
+}
+
 // A texture's `width x height` texels of `texel_size` bytes.
 @(private = "file")
 download :: proc(g: ^GPU, tex: ^sdl.GPUTexture, width, height, texel_size: u32, allocator := context.allocator) -> (pixels: []u8, err: o3d.Error) {

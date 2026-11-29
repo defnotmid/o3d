@@ -6,13 +6,13 @@
 layout(location = 0) out vec4 o_depth;
 
 void main() {
-	float d = textureLod(block[0].depth_map, block[0].depth_sampler, gl_FragCoord.xy / block[0].frame.xy, 0.0).r;
+	float d = textureLod(depth_map, depth_sampler, gl_FragCoord.xy / frame.xy, 0.0).r;
 	if (d <= 0.0) {
-		o_depth = vec4(block[0].params.zzz, 0.0);
+		o_depth = vec4(params.zzz, 0.0);
 		return;
 	}
-	float near = block[0].params.x;
-	float far = block[0].params.y;
-	float v = block[0].params.w != 0.0 ? far - d * (far - near) : near * far / (near + d * (far - near));
+	float near = params.x;
+	float far = params.y;
+	float v = params.w != 0.0 ? far - d * (far - near) : near * far / (near + d * (far - near));
 	o_depth = vec4(v, v, v, 1.0);
 }

@@ -460,9 +460,8 @@ shader_options :: proc "contextless" (formats: Shader_Formats, extra := oksl.Opt
 
 Shaders :: struct {
 	generation: Generation, // of these contents, for the GPU's pipelines
-	// The GPU code each shader is compiled to: the GPU renderer's
-	// (sdlgpu.shader_formats), none when only the software renderer draws.
-	// Set before the first shader.
+	// The GPU code each ShaderMaterial compiles to (currently `sdlgpu.shader_formats`);
+	// none when only the software renderer or `oplatgpu` draws. Set before the first shader.
 	formats: Shader_Formats,
 	list: [dynamic]Shader,
 	keys: map[string]Shader_Id,

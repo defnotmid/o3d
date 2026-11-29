@@ -5,8 +5,10 @@
 3D for Odin in three.js's vocabulary, for rendering video frames: every
 frame is described from scratch (a camera, lights, geometry with materials),
 so a frame is a pure function of whatever drives it. Drawn on the GPU
-through SDL_GPU (Vulkan, Metal, Direct3D 12), with a software renderer that draws the
-same pixels on the CPU and is the reference the GPU is tested against.
+through oplat's gpu/ (Vulkan 1.3 and Metal 3: `o3d/oplatgpu`), with a software
+renderer that draws the same pixels on the CPU and is the reference the GPU is
+tested against. The SDL_GPU backend (`o3d/sdlgpu`: Vulkan, Metal, Direct3D 12)
+stays until its last user has moved off it.
 
 The mascot, Oxa, is drawn by `tools/mascot/oxa.py`: `assets/logo.svg`
 keeps its gills, eyes and mouths as layers a script switches by id, each
@@ -14,7 +16,7 @@ colour one traced path, plus a hidden `silhouette` (all of Oxa as one
 outline with its hole) to extrude, morph or collide.
 
 MIT licensed ([LICENSE](LICENSE)); what it carries (oksl, ocurves,
-oicut's image package, SDL 3, three.js's models, Odin's
+oicut's image package, oplat, SDL 3, three.js's models, Odin's
 packages) is in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
@@ -389,7 +391,20 @@ w.shader_maps[o3d.shader_map(&shaders, wave, "map")] = earth   // its `uniform s
 // it writes light, fogged as the standard material: `gl_FragColor = vec4(fogged(c, vWorld), 1.0);`
 append(&scene.draws, o3d.Draw{o3d.sphere(&geos, 1), o3d.compose(), w})
 
-// GPU (o3d/sdlgpu): borrows the host's SDL_GPU device, or makes a headless one
+// GPU (o3d/oplatgpu): borrows the host's gpu.Device (one per process), or makes one
+og: oplatgpu.GPU
+oplatgpu.init(&og, device)
+oout := oplatgpu.target(&og, 1920, 1080)
+oplatgpu.render(&og, &scene, &geos, &shaders, oout, 1920, 1080, &rec, &textures)   // or nil rec: submit and wait
+// The host begins and submits `rec`. o3d keeps a pointer to each recorder it recorded into, so
+// it stays at its address until it is submitted (or destroyed) and then
+// oplatgpu.recorders_resolve(&og), or any other call taking &og, has returned.
+// `oout` is written by a copy: barrier before sampling it. ShaderMaterials aren't drawn here
+// yet (o3d's material API replaces them); prepare/record, record_depth_into,
+// texture_set_external (a gpu.Texture) and record_motion_blur work as sdlgpu's below.
+oplatgpu.destroy(&og)   // after every Job and Motion_Tables, with no recorder left open
+
+// GPU (o3d/sdlgpu, until onimite moves off it): borrows the host's SDL_GPU device, or makes a headless one
 g: o3d_sdlgpu.GPU
 o3d_sdlgpu.init(&g, device)
 out := o3d_sdlgpu.target(&g, 1920, 1080)
@@ -423,20 +438,23 @@ pixels := o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, pool, &t
 ```
 
 o3d imports oksl as `deps:oksl`, ocurves' core-only curves package as
-`deps:ocurves` and oicut's image package (texture decoding, PNG writing)
-as `deps:oicut/image`: clone [oksl](https://github.com/defnotmid/oksl),
-[ocurves](https://github.com/defnotmid/ocurves) and
-[oicut](https://github.com/defnotmid/oicut) next to o3d, and builds pass
+`deps:ocurves`, oicut's image package (texture decoding, PNG writing)
+as `deps:oicut/image` and, in `o3d/oplatgpu`, oplat's GPU API as
+`deps:oplat/gpu`: clone [oksl](https://github.com/defnotmid/oksl),
+[ocurves](https://github.com/defnotmid/ocurves),
+[oicut](https://github.com/defnotmid/oicut) and
+[oplat](https://github.com/defnotmid/oplat) next to o3d, and builds pass
 `-collection:deps=..` (the directory holding them). There is no shader
 toolchain: oksl compiles `shaders/` at load, with ocurves' `curves.GLSL`
 for exact shapes. o3d does not compile against an ocurves whose words
 have another layout (`curves.FORMAT`; each o3d tag names the ocurves it
 needs), where its shapes would draw garbage.
 
-- `odin test . -collection:deps=..` and `odin test sdlgpu
-  -collection:deps=..`: the CPU and GPU tests. A GPU test fails without a
-  device unless `O3D_NO_GPU=1` (CI without a GPU; macOS, below).
-- `odin run tools/gpu_check -collection:deps=.. [-- [-compare baseline.txt] [out_dir]]`:
+- `odin test . -collection:deps=..`, `odin test oplatgpu -collection:deps=..`
+  and `odin test sdlgpu -collection:deps=..`: the CPU and GPU tests. A GPU
+  test fails without a device unless `O3D_NO_GPU=1` (CI without a GPU; macOS,
+  below, for sdlgpu).
+- `odin run tools/gpu_check -collection:deps=.. [-- [-oplat] [-compare baseline.txt] [-light] [out_dir]]`:
   every GPU-vs-software parity case (`PARITY_CASES`) on the main thread, by
   PSNR, optionally saving both frames, then the external texture, prepared
   jobs, depth and depth image checks. On macOS this is the GPU check: SDL's
@@ -444,6 +462,10 @@ needs), where its shapes would draw garbage.
   `-compare` takes an earlier run's output, saved as it printed (`gpu_check >
   baseline.txt`) on the same device, and fails as well when a case drops more
   than 3 dB below its PSNR there or a case or check in it is missing from the run.
+  `-oplat` checks `o3d/oplatgpu` instead of sdlgpu, leaving out the cases that
+  draw ShaderMaterials; `-light` also writes each case's frame light before
+  the output pass, from the GPU and the software renderer, as raw floats
+  (with an `out_dir`).
 - `odin run bench -collection:deps=.. -o:speed`: the zero-allocation
   software benchmark; `odin run demo -collection:deps=.. -- out_dir`: a
   test scene both ways to PNGs.

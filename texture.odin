@@ -180,7 +180,7 @@ texture_finish :: proc(t: ^Textures, tex: ^Texture) -> Texture_Id {
 
 // Adds a texture whose pixels live on the GPU, outside `t`, changing every
 // frame (a video): the GPU renderer samples what the host binds to the id
-// (`o3d_sdlgpu.texture_set_external`) without mipmaps unless that texture
+// (via the GPU backend's `texture_set_external`) without mipmaps unless that texture
 // has them; the software renderer, with no texels, samples white (the
 // material's own colour). `width x height` is what it expects, for the host.
 texture_add_external :: proc(t: ^Textures, width, height: int) -> Texture_Id {
