@@ -62,6 +62,7 @@ motion_params :: proc "contextless" (c: Camera, height: int) -> Motion_Blur {
 // overlaps; `pool` shares the rows. post.frag's motion passes, as the GPU's
 // `record_motion_blur`.
 motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32, pool: ^thread.Pool = nil) {
+	t.programs.push = true
 	tile := max(int(math.ceil(params.max_blur)), 1)
 	tiles_w, tiles_h := (width + tile - 1) / tile, (height + tile - 1) / tile
 	block := Post_Block {

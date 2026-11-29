@@ -1038,7 +1038,7 @@ test_alpha_mask_ao_and_uv_transform :: proc(t: ^testing.T) {
 // background pixels.
 @(test)
 test_tone_mapping_and_fog :: proc(t: ^testing.T) {
-	programs: Programs
+	programs := Programs{push = true}
 	defer programs_destroy(&programs)
 	close :: proc(a, b: Vec3) -> bool {
 		return linalg.length(a - b) < 1e-3

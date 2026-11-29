@@ -642,9 +642,15 @@ needs), where its shapes would draw garbage.
   those through their uniform blocks. Boolean sets are bit sets
   (`Material_Flags`, `Shading_Flags`, `Texture_Slots`, a pixel's covered
   samples).
-- **Shader contract:** the shaders' uniforms are Odin structs
+- **Shader contract:** the shaders' blocks are Odin structs
   (`Draw_Block`, `Material_Block`, `Frame_Block`, `Post_Block` and the
-  passes'), declared to the GLSL from their fields (`u_<field>`); a
+  passes'). In the push-block form (`shaders/push/`, `shading_push.odin`,
+  which the software renderer runs) the GLSL's structs are written from
+  them and read where they are, through the push block's addresses
+  (`Push`, `Pass_Push`), with the textures' and samplers' handles in the
+  blocks; every compile checks oksl's layout of each against Odin's. In
+  sdlgpu's form (`shaders/`, until sdlgpu goes) they are declared from
+  their fields as uniforms (`u_<field>`); a
   variant keeps the fields it reads (oksl's layout) and a field table
   copies them from the struct. `Shading_Flag`s become `FLAG_*` defines,
   the frame's lights and shadows code generated per variant, and the
@@ -928,9 +934,13 @@ needs), where its shapes would draw garbage.
 - **Shaders:** all are GLSL compiled at load by oksl, which is plain Odin
   in the binary (no external toolchain), to the GPU device's format
   (SPIR-V for Vulkan, MSL for Metal, DXBC for Direct3D 12; `Shader_Formats`)
-  and to programs its CPU interpreter runs, so both renderers run the same program. o3d's
-  own (`shaders/o3d.vert`, `o3d.frag`, `o3d_depth.frag`, `post.frag` and
-  the fullscreen passes) are compiled per variant (`Programs`,
+  and to programs its CPU interpreter runs. o3d's
+  own (`o3d.vert`, `o3d.frag`, `o3d_depth.frag`, `post.frag` and
+  the fullscreen passes) are in two forms while o3d moves to oplat's
+  `gpu/`: `shaders/push/`, oplat's push-block form (oksl's `Layout.Oplat`),
+  which the software renderer runs (`Programs.push`), and `shaders/`,
+  SDL_GPU's, which sdlgpu runs until it goes; the software renderer's
+  frames are the same as from `shaders/`. They are compiled per variant (`Programs`,
   `program_get`): one per `Program_Key` (the material's flags, uv sets and
   layer maps; the entry: main, cut, mirror, sprite, curves; mesh, skinned
   or quads; the frame's light kinds, shadows, environment and fog), the

@@ -1,6 +1,7 @@
 package o3d
 
 import "core:math"
+import "core:mem"
 import "core:slice"
 
 import "deps:oksl"
@@ -82,20 +83,19 @@ fill_band_bg :: proc(job: ^Frame_Job, s: ^Software, w: ^Worker, width, y0, y1: i
 	}
 	tex, _ := texture_get(job.textures, job.bg_tex)
 	bb := Background_Block {
-		inv_view_proj = job.inv_vp,
-		frame         = {f32(width), f32(job.height), 0, 0},
-		background    = {job.bg_intensity, job.bg_lod, 1 if tex.hdr else 0, 0},
+		inv_view_proj      = job.inv_vp,
+		frame              = {f32(width), f32(job.height), 0, 0},
+		background         = {job.bg_intensity, job.bg_lod, 1 if tex.hdr else 0, 0},
+		background_map     = texture_handle(s, job.bg_tex),
+		background_sampler = SAMPLER_ENV,
 	}
-	block: [256]u8 = ---
-	block_fill(&x.block, {&bb, nil}, block[:])
-	// Its map repeating around and clamped at its poles (none reads 0).
-	maps: [1]oksl.Channel_Image
-	maps[0], _ = texture_image(s, job.textures, job.bg_tex, {.Repeat, .Clamp}, &w.levels[0])
+	span, push := pass_span(&bb)
+	spans := [1]oksl.Gpu_Span{span}
 	table_grow_non_zero(&w.rows[0], width * STAGE_ROWS)
 	for r0 := y0; r0 < y1; r0 += STAGE_ROWS {
 		r1 := min(r0 + STAGE_ROWS, y1)
 		targets := [1][][4]f32{w.rows[0][:]}
-		oksl.run_targets(&x.pipeline.fragment.program, block[:x.block.size], width, job.height, targets[:], &w.vm, {y = r0, w = width, h = r1 - r0, channel_images = maps[:], region_targets = true})
+		oksl.run_targets(&x.pipeline.fragment.program, mem.ptr_to_bytes(&push), width, job.height, targets[:], &w.vm, {y = r0, w = width, h = r1 - r0, region_targets = true, spans = spans[:], textures = s.texture_table[:], samplers = oksl.OPLAT_SAMPLERS[:]})
 		for y in r0 ..< r1 {
 			for x in 0 ..< width {
 				base := (y * width + x) * SAMPLES
@@ -141,15 +141,15 @@ draw_depth_band :: proc(data: rawptr, band, wi: int) {
 	slice.fill(smap[y0 * size:y1 * size], 0)
 	if x := &s.programs.passes[.Velocity_Far]; x.pipeline != nil && job.velocity != nil {
 		far := Far_Block{opened_far = job.opened_far, frame = {f32(size), f32(job.height), 0, 0}}
-		block: [256]u8 = ---
-		block_fill(&x.block, {&far, nil}, block[:])
+		span, push := pass_span(&far)
+		spans := [1]oksl.Gpu_Span{span}
 		w := &s.workers[wi]
 		table_grow_non_zero(&w.rows[0], size * STAGE_ROWS)
 		table_grow_non_zero(&w.rows[1], size * STAGE_ROWS)
 		for r0 := y0; r0 < y1; r0 += STAGE_ROWS {
 			n := size * (min(r0 + STAGE_ROWS, y1) - r0)
 			targets := [3][][4]f32{nil, w.rows[0][:n], w.rows[1][:n]}
-			oksl.run_targets(&x.pipeline.fragment.program, block[:x.block.size], size, job.height, targets[:], &w.vm, {y = r0, w = size, h = n / size, region_targets = true})
+			oksl.run_targets(&x.pipeline.fragment.program, mem.ptr_to_bytes(&push), size, job.height, targets[:], &w.vm, {y = r0, w = size, h = n / size, region_targets = true, spans = spans[:]})
 			for i in 0 ..< n {
 				job.velocity[r0 * size + i] = w.rows[0][i].xy
 				job.nearness[r0 * size + i] = w.rows[1][i].x
@@ -246,16 +246,8 @@ flush_depth_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
 		x := &s.programs.list[job.programs[draw]]
 		quad_values(s, q, x.pipeline.vertex.varying_floats, &x.corners)
 		quads.varyings, quads.depth = q.values[:], q.depths[:]
-		images := program_maps(job, x, m, &w.levels)
-		fb: [size_of(Material_Block) + size_of(Frame_Block)]u8 = ---
-		block_fill(&x.fragment, {&s.material_blocks[draw], job.frame_block}, fb[:])
-		buffers: [2][]u32
-		for b, i in x.fragment_buffers {
-			if b == .Curve_Words {
-				buffers[i] = job.geos.curve_words[:]
-			}
-		}
-		oksl.run_fragment(&x.pipeline.fragment.program, fb[:x.fragment.size], quads, targets[:], q.shaded[:], &w.vm, {channel_images = images[:], buffers = buffers[:]})
+		run := push_run(job, draw, nil, nil, nil)
+		oksl.run_fragment(&x.pipeline.fragment.program, mem.ptr_to_bytes(&run.push), quads, targets[:], q.shaded[:], &w.vm, push_options(s, &run))
 	}
 	smap := job.depth_target
 	for qi in 0 ..< nq {
@@ -423,21 +415,10 @@ flush_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
 		targets := [1][][4]f32{q.targets[0][:]}
 		oksl.run_fragment(program, block(job.blocks, draw, .Fragment), quads, targets[:], q.shaded[:], &w.vm, {channel_images = images[:]}, q.masks[:])
 	} else {
-		images := program_maps(job, x, m, &w.levels)
-		fb: [size_of(Material_Block) + size_of(Frame_Block)]u8 = ---
-		block_fill(&x.fragment, {&s.material_blocks[draw], job.frame_block}, fb[:])
-		buffers: [2][]u32
-		for b, i in x.fragment_buffers {
-			#partial switch b {
-			case .Sprite_Rows:
-				buffers[i] = slice.reinterpret([]u32, s.expanded.sprite_rows[:])
-			case .Curve_Words:
-				buffers[i] = job.geos.curve_words[:]
-			}
-		}
+		run := push_run(job, draw, nil, nil, nil)
 		// The light, and in the mirror's pass the run (o3d.frag's o_run).
 		targets := [2][][4]f32{q.targets[0][:], q.targets[1][:] if job.runs != nil else nil}
-		oksl.run_fragment(program, fb[:x.fragment.size], quads, targets[:], q.shaded[:], &w.vm, {channel_images = images[:], buffers = buffers[:]}, q.masks[:])
+		oksl.run_fragment(program, mem.ptr_to_bytes(&run.push), quads, targets[:], q.shaded[:], &w.vm, push_options(s, &run), q.masks[:])
 	}
 	blend := blend_of(m)
 	// The mirror's runs: o3d's draws but particles (as the GPU's targets).
@@ -513,73 +494,6 @@ texture_image :: proc "contextless" (s: ^Software, t: ^Textures, id: Texture_Id,
 		im.format, im.pixels = .Rgba8, slice.to_bytes(t.texels[tex.first_texel:][:w * h])
 	}
 	return im, true
-}
-
-// What an o3d variant's channels read for a draw, as bound images: its
-// material maps repeating (white without one), the environment repeating
-// around and clamped at its poles, the shadow maps and the frame's depth
-// nearest, the frame map (glass's frame behind, or the reflection) clamped;
-// an unbound one (no environment, shadow, depth or frame map) reads 0. The
-// textures' levels are in `levels` (the worker's).
-@(private = "file")
-program_maps :: proc(job: ^Frame_Job, x: ^Program, m: ^Shading_Material, levels: ^[oksl.SAMPLER_COUNT]Image_Levels) -> (images: [oksl.SAMPLER_COUNT]oksl.Channel_Image) {
-	s := job.s
-	for k, c in x.maps {
-		id: Texture_Id
-		#partial switch k {
-		case .Color:
-			id = m.color_map
-		case .Normal:
-			id = m.normal_map
-		case .Roughness:
-			id = m.roughness_map
-		case .Emissive:
-			id = m.emissive_map
-		case .Metalness:
-			id = m.metalness_map
-		case .Ao:
-			id = m.ao_map
-		case .Alpha:
-			id = m.alpha_map
-		case .Env_Radiance, .Env_Irradiance:
-			// No environment reads 0, as unbound.
-			id = job.env.radiance if k == .Env_Radiance else job.env.irradiance
-			images[c], _ = texture_image(s, job.textures, id, {.Repeat, .Clamp}, &levels[c])
-			continue
-		case .Layer0:
-			id = m.layer_textures[0]
-		case .Layer1:
-			id = m.layer_textures[1]
-		case .Shadow0, .Shadow1, .Shadow2, .Shadow3:
-			i := int(k) - int(Program_Map.Shadow0)
-			n := job.shadows[i].size
-			if n > 0 && len(s.shadow_maps[i]) == n * n {
-				images[c] = oksl.channel_image(s.shadow_maps[i], n, n)
-			}
-			continue
-		case .Frame:
-			// Glass: the frame before it; a reflective draw: the reflection
-			// (none through the mirror).
-			if !job.mirrored {
-				images[c] = job.snapshot if .Transmission in m.flags else job.reflection
-			}
-			continue
-		case .Scene_Depth:
-			if n := job.width * job.height; n > 0 && len(s.depth_map) >= n {
-				images[c] = oksl.channel_image(s.depth_map[:n], job.width, job.height)
-			}
-			continue
-		case:
-			continue
-		}
-		bound: bool
-		images[c], bound = texture_image(s, job.textures, id, {.Repeat, .Repeat}, &levels[c])
-		if !bound {
-			// No map, or an external one nothing is bound to: as no map.
-			images[c] = white_image()
-		}
-	}
-	return
 }
 
 // A ShaderMaterial draw's channels as bound images: its textures repeating
@@ -771,9 +685,10 @@ software_depth_image :: proc(s: ^Software, far: f32, out: []f16) {
 	c := s.camera
 	near := c.near if c.near > 0 else 0.1
 	cam_far := c.far if c.far > near else near * 1e4
-	params := Depth_Image_Block{params = {near, cam_far, far, 1 if c.orthographic else 0}, frame = {f32(s.width), f32(s.height), 0, 0}}
-	block: [256]u8 = ---
-	block_fill(&x.block, {&params, nil}, block[:])
+	// Its one texture, the frame's depth (handle 0 of its own table).
+	params := Depth_Image_Block{params = {near, cam_far, far, 1 if c.orthographic else 0}, frame = {f32(s.width), f32(s.height), 0, 0}, depth_map = 0, depth_sampler = SAMPLER_NEAREST}
+	span, push := pass_span(&params)
+	spans := [1]oksl.Gpu_Span{span}
 	depth := [1]oksl.Channel_Image{oksl.channel_image(s.depth_map[:n], s.width, s.height)}
 	if len(s.workers) == 0 {
 		table_grow(&s.workers, 1)
@@ -783,10 +698,156 @@ software_depth_image :: proc(s: ^Software, far: f32, out: []f16) {
 		rows := min(STAGE_ROWS, s.height - y0)
 		table_grow_non_zero(&w.rows[0], s.width * rows)
 		targets := [1][][4]f32{w.rows[0][:s.width * rows]}
-		oksl.run_targets(&x.pipeline.fragment.program, block[:x.block.size], s.width, s.height, targets[:], &w.vm, {y = y0, w = s.width, h = rows, channel_images = depth[:], region_targets = true})
+		oksl.run_targets(&x.pipeline.fragment.program, mem.ptr_to_bytes(&push), s.width, s.height, targets[:], &w.vm, {y = y0, w = s.width, h = rows, region_targets = true, spans = spans[:], textures = depth[:], samplers = oksl.OPLAT_SAMPLERS[:]})
 		for v, i in w.rows[0][:s.width * rows] {
 			o := (y0 * s.width + i) * 4
 			out[o], out[o + 1], out[o + 2], out[o + 3] = f16(v.r), f16(v.g), f16(v.b), f16(v.a)
 		}
 	}
+}
+
+// ---- the push-block form's bindings ---------------------------------------------------
+
+// The texture table's entries (Software.texture_table, which Gpu_Texture
+// handles index): nothing (oksl reads 0 there), white (a map without a
+// texture, as the GPU's dummy texture), the frame's textures by id from
+// TEXTURE_FIRST (texture_handle), then the frame's own (Table_Frame).
+TEXTURE_NONE :: Gpu_Texture(0)
+TEXTURE_WHITE :: Gpu_Texture(1)
+@(private = "file")
+TEXTURE_FIRST :: 2
+
+// The frame's own textures in the table: the shadow maps, the frame's
+// depth, the frame before its transmissive draws and the reflection.
+@(private)
+Table_Frame :: enum u8 {
+	Shadow0,
+	Shadow1,
+	Shadow2,
+	Shadow3,
+	Depth,
+	Snapshot,
+	Reflection,
+}
+
+// The frame's texture table: each texture as oksl samples it (white where
+// none is bound, as no map), the frame's own entries empty until they are
+// drawn (texture_table_set).
+@(private)
+texture_table_build :: proc(s: ^Software, t: ^Textures) {
+	n := len(t.list) if t != nil else 0
+	s.table_textures = n
+	table_grow_non_zero(&s.texture_table, TEXTURE_FIRST + n + len(Table_Frame))
+	table_grow_non_zero(&s.texture_levels, n)
+	s.texture_table[TEXTURE_NONE] = {}
+	s.texture_table[TEXTURE_WHITE] = white_image()
+	for i in 0 ..< n {
+		im, bound := texture_image(s, t, Texture_Id(i + 1), {.Repeat, .Repeat}, &s.texture_levels[i])
+		s.texture_table[TEXTURE_FIRST + i] = im if bound else white_image()
+	}
+	for k in Table_Frame {
+		s.texture_table[table_frame(s, k)] = {}
+	}
+}
+
+// Texture `id`'s handle: white for none, or one the table lacks.
+@(private)
+texture_handle :: proc "contextless" (s: ^Software, id: Texture_Id) -> Gpu_Texture {
+	return Gpu_Texture(TEXTURE_FIRST - 1 + int(id)) if id != 0 && int(id) <= s.table_textures else TEXTURE_WHITE
+}
+
+@(private)
+table_frame :: proc "contextless" (s: ^Software, k: Table_Frame) -> Gpu_Texture {
+	return Gpu_Texture(TEXTURE_FIRST + s.table_textures + int(k))
+}
+
+// A frame's own texture, once drawn (between passes: the bands only read
+// the table).
+@(private)
+texture_table_set :: proc "contextless" (s: ^Software, k: Table_Frame, im: oksl.Channel_Image) {
+	s.texture_table[table_frame(s, k)] = im
+}
+
+// A draw's Material_Block's maps: its textures' handles.
+@(private)
+material_handles :: proc "contextless" (s: ^Software, out: ^Material_Block, m: ^Shading_Material) {
+	for id, slot in material_map_ids(m) {
+		out.maps[slot] = texture_handle(s, id)
+	}
+}
+
+// A pass's Frame_Block's textures and samplers: the environment's maps
+// (none reads 0), the shadow maps, the frame's depth, and, but through the
+// mirror (`mirrored`: nothing there), the frame before glass and the
+// reflection.
+@(private)
+frame_handles :: proc "contextless" (s: ^Software, out: ^Frame_Block, env: Shading_Environment, shadows: int, mirrored: bool) {
+	out.env_radiance = texture_handle(s, env.radiance) if env.radiance != 0 else TEXTURE_NONE
+	out.env_irradiance = texture_handle(s, env.irradiance) if env.irradiance != 0 else TEXTURE_NONE
+	for i in 0 ..< shadows {
+		out.shadow_maps[i] = table_frame(s, Table_Frame(int(Table_Frame.Shadow0) + i))
+	}
+	out.scene_depth = table_frame(s, .Depth)
+	if !mirrored {
+		out.snapshot = Gpu_Texture_Array(table_frame(s, .Snapshot))
+		out.reflection = Gpu_Texture_Array(table_frame(s, .Reflection))
+	}
+	out.map_sampler, out.env_sampler, out.nearest_sampler, out.frame_sampler = SAMPLER_MAP, SAMPLER_ENV, SAMPLER_NEAREST, SAMPLER_FRAME
+}
+
+// The push block's addresses, as Push lists them: each is span k's base
+// (the k-th field's memory there), 0 for no memory.
+@(private = "file")
+PUSH_SPANS :: size_of(Push) / size_of(u64)
+#assert(size_of(Push) == PUSH_SPANS * size_of(u64))
+
+@(private = "file")
+span_base :: #force_inline proc "contextless" (k: int) -> u64 {
+	return u64(k + 1) << 40
+}
+
+// A draw's push block and the memory its addresses point into: its
+// geometry's vertices from its first (`verts`, `skin`: the vertex stage's),
+// its Draw_Block (`db`: the vertex stage's), its Material_Block, the pass's
+// Frame_Block, and the frame's tables.
+@(private)
+Push_Run :: struct {
+	push:  Push,
+	spans: [PUSH_SPANS]oksl.Gpu_Span,
+}
+
+@(private)
+push_run :: proc "contextless" (job: ^Frame_Job, draw: int, verts: []Vertex, skin: []Skin_Vertex, db: ^Draw_Block) -> (r: Push_Run) {
+	s := job.s
+	memory := [PUSH_SPANS][]u8 {
+		slice.to_bytes(verts),
+		slice.to_bytes(skin),
+		slice.to_bytes(job.geos.morph_deltas[:]),
+		slice.to_bytes(s.joint_table[:]),
+		slice.to_bytes(s.expanded.rows[:]),
+		mem.ptr_to_bytes(db) if db != nil else nil,
+		slice.to_bytes(s.material_blocks[draw:][:1]),
+		mem.ptr_to_bytes(job.frame_block),
+		slice.to_bytes(s.expanded.sprite_rows[:]),
+		slice.to_bytes(job.geos.curve_words[:]),
+	}
+	addresses := (^[PUSH_SPANS]u64)(&r.push)
+	for b, k in memory {
+		r.spans[k] = {span_base(k), b}
+		addresses[k] = span_base(k) if len(b) > 0 else 0
+	}
+	return
+}
+
+// oksl's options for a push-block run: its memory, the frame's texture
+// table and oplat gpu/'s samplers.
+@(private)
+push_options :: #force_inline proc "contextless" (s: ^Software, r: ^Push_Run) -> oksl.Run_Options {
+	return {spans = r.spans[:], textures = s.texture_table[:], samplers = oksl.OPLAT_SAMPLERS[:]}
+}
+
+// A fullscreen pass's block's memory and its push block (Pass_Push).
+@(private)
+pass_span :: #force_inline proc "contextless" (block: ^$T) -> (oksl.Gpu_Span, Pass_Push) {
+	return {span_base(0), mem.ptr_to_bytes(block)}, {span_base(0)}
 }
