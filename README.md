@@ -436,11 +436,14 @@ needs), where its shapes would draw garbage.
 - `odin test . -collection:deps=..` and `odin test sdlgpu
   -collection:deps=..`: the CPU and GPU tests. A GPU test fails without a
   device unless `O3D_NO_GPU=1` (CI without a GPU; macOS, below).
-- `odin run tools/gpu_check -collection:deps=.. [-- out_dir]`: every
-  GPU-vs-software parity case (`PARITY_CASES`) on the main thread, by PSNR,
-  optionally saving both frames, then the external texture, prepared
+- `odin run tools/gpu_check -collection:deps=.. [-- [-compare baseline.txt] [out_dir]]`:
+  every GPU-vs-software parity case (`PARITY_CASES`) on the main thread, by
+  PSNR, optionally saving both frames, then the external texture, prepared
   jobs, depth and depth image checks. On macOS this is the GPU check: SDL's
   Metal driver needs the main thread, which `odin test` does not give.
+  `-compare` takes an earlier run's output, saved as it printed (`gpu_check >
+  baseline.txt`) on the same device, and fails as well when a case drops more
+  than 3 dB below its PSNR there or a case or check in it is missing from the run.
 - `odin run bench -collection:deps=.. -o:speed`: the zero-allocation
   software benchmark; `odin run demo -collection:deps=.. -- out_dir`: a
   test scene both ways to PNGs.
