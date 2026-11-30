@@ -477,14 +477,12 @@ test_gltf_skinning :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, track.total_memory_allocated, 0)
 
-	// ShaderMaterial on a skinned draw: receives posed positions.
+	// Custom material on a skinned draw: receives posed positions.
 	shaders: Shaders
 	defer shaders_destroy(&shaders)
-	sh_id, sh_err := shader(
-		&shaders,
-		`void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
-		`void main() { gl_FragColor = vec4(0.2, 0.9, 0.3, 1.0); }`,
-	)
+	sh_id, sh_err := shader(&shaders, {
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.2, 0.9, 0.3, 1.0); }`,
+	})
 	testing.expect_value(t, len(sh_err), 0)
 	custom_mat := MATERIAL_DEFAULT
 	custom_mat.shader = sh_id
@@ -493,7 +491,7 @@ test_gltf_skinning :: proc(t: ^testing.T) {
 	scene.camera = {position = {0, 1, 3.5}, target = {0, 1, 0}, fov = 50, near = 0.1, far = 20}
 	gltf_draw(&scene, &model, anim = 0, time = 1, loop = false, override_material = &custom_mat)
 	px_sh := software_render(&sw, &scene, &geos, &shaders, 64, 64)
-	testing.expect(t, px_sh[(32 * 64 + 22) * 4 + 1] > 200, "ShaderMaterial on skinned draw renders bent bar on left")
+	testing.expect(t, px_sh[(32 * 64 + 22) * 4 + 1] > 200, "custom material on skinned draw renders bent bar on left")
 }
 
 // Hand-made two-target cube (8 vertices, 12 triangles):

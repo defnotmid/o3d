@@ -1,8 +1,7 @@
 // Draws GPU-vs-software parity cases (o3d/parity PARITY_CASES) and backend
-// checks (`external`, `jobs`, `depth`, `depth_image`) on `sdlgpu` (default) or
-// `oplatgpu` (`-oplat`).
+// checks (`external`, `jobs`, `depth`, `depth_image`) on `oplatgpu`.
 //
-//     odin run tools/gpu_check -collection:deps=.. [-- [-oplat] [-light] [-compare baseline.txt] [-no-validation] [out_dir]]
+//     odin run tools/gpu_check -collection:deps=.. [-- [-light] [-compare baseline.txt] [-no-validation] [out_dir]]
 //
 // With `out_dir`, each drawn case's frames are saved as <case>.gpu.png and
 // <case>.software.png. With `-light`, the resolved RGBA16F light target before
@@ -10,9 +9,7 @@
 // saved as raw little-endian `[4]f32` files (<case>.gpu.light.f32 and
 // <case>.software.light.f32, `width * height * 16` bytes). With `-compare`, an
 // earlier run's saved output is the baseline: a case more than MAX_PSNR_DROP dB
-// below its baseline PSNR fails, as does a non-skipped case or check it lists
-// that this run lacks. Under `-oplat`, cases containing ShaderMaterials (out of
-// scope for oplatgpu pending the material API) are skipped cleanly and listed.
+// below its baseline PSNR fails, as does a case or check it lists that this run lacks.
 package o3d_gpu_check
 
 import "core:fmt"
@@ -24,7 +21,6 @@ import image "deps:oicut/image"
 
 import oplat "../../oplatgpu"
 import parity "../../parity"
-import sdlgpu "../../sdlgpu"
 
 MAX_PSNR_DROP :: 3.0
 
@@ -61,20 +57,18 @@ load_baseline :: proc(path: string) -> (base: map[string]f64, raw: string) {
 
 main :: proc() {
 	dir, compare := "", ""
-	use_oplat, dump_light, no_validation := false, false, false
+	dump_light, no_validation := false, false
 	for i := 1; i < len(os.args); i += 1 {
 		arg := os.args[i]
 		if arg == "-compare" && i + 1 < len(os.args) {
 			compare = os.args[i + 1]
 			i += 1
-		} else if arg == "-oplat" {
-			use_oplat = true
 		} else if arg == "-light" {
 			dump_light = true
 		} else if arg == "-no-validation" {
 			no_validation = true
 		} else if strings.has_prefix(arg, "-") || dir != "" {
-			fmt.eprintln("usage: gpu_check [-oplat] [-light] [-compare baseline.txt] [-no-validation] [out_dir]")
+			fmt.eprintln("usage: gpu_check [-light] [-compare baseline.txt] [-no-validation] [out_dir]")
 			os.exit(1)
 		} else {
 			dir = arg
@@ -91,56 +85,28 @@ main :: proc() {
 	defer delete(base)
 	defer delete(raw)
 
-	g_sdl: sdlgpu.GPU
 	g_oplat: oplat.GPU
-	if use_oplat {
-		if err := oplat.init(&g_oplat, nil, debug = !no_validation); err != nil {
-			fmt.eprintln("gpu_check: no GPU device:", err)
-			os.exit(1)
-		}
-	} else {
-		if err := sdlgpu.init(&g_sdl); err != nil {
-			fmt.eprintln("gpu_check: no GPU device:", err)
-			os.exit(1)
-		}
+	if err := oplat.init(&g_oplat, nil, debug = !no_validation); err != nil {
+		fmt.eprintln("gpu_check: no GPU device:", err)
+		os.exit(1)
 	}
-	defer if use_oplat {
-		oplat.destroy(&g_oplat)
-	} else {
-		sdlgpu.destroy(&g_sdl)
-	}
+	defer oplat.destroy(&g_oplat)
 
 	failed := 0
 	checked := 0
-	skipped: [dynamic]string
-	defer delete(skipped)
 
 	for c in parity.PARITY_CASES {
 		psnr: f64
 		gpu_px, cpu_px: []u8
 		gpu_light, cpu_light: [][4]f32
-		case_skipped: bool
 		err: string
 		gp_l := &gpu_light if dump_light else nil
 		cp_l := &cpu_light if dump_light else nil
-		if use_oplat {
-			psnr, gpu_px, cpu_px, case_skipped, err = oplat.parity_check(&g_oplat, c, gp_l, cp_l)
-		} else {
-			psnr, gpu_px, cpu_px, err = sdlgpu.parity_check(&g_sdl, c, gp_l, cp_l)
-		}
+		psnr, gpu_px, cpu_px, err = oplat.parity_check(&g_oplat, c, gp_l, cp_l)
 		defer delete(gpu_px)
 		defer delete(cpu_px)
 		defer delete(gpu_light)
 		defer delete(cpu_light)
-
-		if case_skipped {
-			if c.name in base {
-				delete_key(&base, c.name)
-			}
-			append(&skipped, c.name)
-			fmt.printf("%-18s SKIP  uses ShaderMaterial (out of scope)\n", c.name)
-			continue
-		}
 
 		checked += 1
 		base_psnr, in_base := base[c.name]
@@ -182,10 +148,10 @@ main :: proc() {
 		name, ok, err: string,
 	}
 	checks := [4]Check {
-		{"external", "bound = uploaded, unbound = no map", oplat.external_check(&g_oplat) if use_oplat else sdlgpu.external_check(&g_sdl)},
-		{"jobs", "prepared, recorded = rendered", oplat.jobs_check(&g_oplat) if use_oplat else sdlgpu.jobs_check(&g_sdl)},
-		{"depth", "GPU depth = software depth", oplat.depth_check(&g_oplat) if use_oplat else sdlgpu.depth_check(&g_sdl)},
-		{"depth_image", "GPU depth image = software's", oplat.depth_image_check(&g_oplat) if use_oplat else sdlgpu.depth_image_check(&g_sdl)},
+		{"external", "bound = uploaded, unbound = no map", oplat.external_check(&g_oplat)},
+		{"jobs", "prepared, recorded = rendered", oplat.jobs_check(&g_oplat)},
+		{"depth", "GPU depth = software depth", oplat.depth_check(&g_oplat)},
+		{"depth_image", "GPU depth image = software's", oplat.depth_image_check(&g_oplat)},
 	}
 	for c in checks {
 		checked += 1
@@ -203,18 +169,10 @@ main :: proc() {
 		checked += 1
 	}
 
-	validation_failed := false
-	if use_oplat {
-		val_errs := g_oplat.device.validation_errors
-		fmt.printf("validation_errors: %d\n", val_errs)
-		validation_failed = !no_validation && val_errs > 0
-	}
-	if len(skipped) > 0 {
-		fmt.printf("skipped %d ShaderMaterial cases: %s\n", len(skipped), strings.join(skipped[:], ", ", context.temp_allocator))
-		fmt.printf("%d of %d cases match (%d skipped)\n", checked - failed, checked, len(skipped))
-	} else {
-		fmt.printf("%d of %d cases match\n", checked - failed, checked)
-	}
+	val_errs := g_oplat.device.validation_errors
+	fmt.printf("validation_errors: %d\n", val_errs)
+	validation_failed := !no_validation && val_errs > 0
+	fmt.printf("%d of %d cases match\n", checked - failed, checked)
 	if failed > 0 || validation_failed {
 		os.exit(1)
 	}

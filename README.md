@@ -5,10 +5,9 @@
 3D for Odin in three.js's vocabulary, for rendering video frames: every
 frame is described from scratch (a camera, lights, geometry with materials),
 so a frame is a pure function of whatever drives it. Drawn on the GPU
-through oplat's gpu/ (Vulkan 1.3 and Metal 3: `o3d/oplatgpu`), with a software
-renderer that draws the same pixels on the CPU and is the reference the GPU is
-tested against. The SDL_GPU backend (`o3d/sdlgpu`: Vulkan, Metal, Direct3D 12)
-stays until its last user has moved off it.
+through oplat's `gpu/` (Vulkan 1.3 and Metal 3: `o3d/oplatgpu`), with a
+software renderer that draws the same pixels on the CPU and is the reference
+the GPU is tested against.
 
 The mascot, Oxa, is drawn by `tools/mascot/oxa.py`: `assets/logo.svg`
 keeps its gills, eyes and mouths as layers a script switches by id, each
@@ -16,8 +15,7 @@ colour one traced path, plus a hidden `silhouette` (all of Oxa as one
 outline with its hole) to extrude, morph or collide.
 
 MIT licensed ([LICENSE](LICENSE)); what it carries (oksl, ocurves,
-oicut's image package, oplat, SDL 3, three.js's models, Odin's
-packages) is in
+oicut's image package, oplat, three.js's models, Odin's packages) is in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Conventions (three.js's)
@@ -40,18 +38,18 @@ What is known about three.js carries over:
   their `velocity`, and blurs the frame along its motion: given where
   things were at the shutter's opening (the camera's pose,
   `camera.opened`; a draw's model, instances, joints, morph weights and
-  ShaderMaterial uniforms, `scene_set_draw_opened`, `_opened_instances`,
-  `_opened_joints`, `_opened_morphs`, `_opened_uniforms`; a glTF model's,
-  `gltf_draw`'s `opened`; none: where it is now), each pixel streaks from
-  there through now and on as far again, up to `max_blur` of the frame's
+  custom material parameters, `scene_set_draw_opened`, `_opened_instances`,
+  `_opened_joints`, `_opened_morphs`, `scene_set_draw_opened_params`; a glTF
+  model's, `gltf_draw`'s `opened`; none: where it is now), each pixel streaks
+  from there through now and on as far again, up to `max_blur` of the frame's
   height (`MOTION_MAX_BLUR`, 0.04). The frame's depth pass writes each
-  pixel's velocity and nearness (a ShaderMaterial's by its own vertex
-  stage, run once more at the opening by oksl's taps), and a
-  reconstruction filter (`motion_blur.odin`) gathers the light along it
-  before the depth of field. The filter is public for any frame of light:
-  `motion_blur` on spans (software) and `o3d_sdlgpu.record_motion_blur` on
-  textures, with `Motion_Blur{max_blur, depth_scale}` and the caller's
-  `Motion_Tables`.
+  pixel's velocity and nearness (a custom material's by running its `position`
+  hook twice — now with `params` and at the opening with `params_opened` —
+  or with its plain geometry when omitted), and a reconstruction filter
+  (`motion_blur.odin`) gathers the light along it before the depth of field.
+  The filter is public for any frame of light: `motion_blur` on spans
+  (software) and `oplatgpu.record_motion_blur` on textures, with
+  `Motion_Blur{max_blur, depth_scale}` and the caller's `Motion_Tables`.
 - Colours are sRGB; lighting is linear. The frame is drawn in light, as
   three.js's EffectComposer draws into a HalfFloat target: each fragment's
   light, blended toward `scene.fog` (`.Linear` between `near` and `far`, or
@@ -64,7 +62,7 @@ What is known about three.js carries over:
   `.Cineon`, `.ACES_Filmic`, `.AgX`, `.Neutral`, scaled by
   `scene.tone_mapping_exposure`, default 1) and encoded to sRGB (three.js's
   OutputPass). Additive glows add as light; the background colour, the fog
-  and ShaderMaterials' output are light, tone-mapped with the rest.
+  and custom materials' output are light, tone-mapped with the rest.
 - Materials are MeshStandardMaterial (`color`, `metalness`, `roughness`,
   `emissive`, `emissive_intensity`, `ao_map_intensity`, `env_intensity`
   (three.js's envMapIntensity: the environment's light on it as a share of
@@ -98,9 +96,8 @@ What is known about three.js carries over:
   `transmission_map` (red), `thickness_map` (green), each with its
   transform; a material's layer maps may use two distinct textures (the
   GPU binds two; a map in a third is dropped on both renderers — none of
-  the 150 Khronos sample models uses more than two). A ShaderMaterial
-  behind glass is seen as it draws into the frame (its own tone mapping
-  included). Planar reflections (three.js's Reflector, physically):
+  the 150 Khronos sample models uses more than two). A custom material
+  behind glass is seen as it draws into the frame. Planar reflections (three.js's Reflector, physically):
   `Scene.reflector` is a plane
   (`point`, `normal` toward the side it mirrors, `scale` the reflection's
   share of the frame's size, 0.5 by default), and a material flagged
@@ -120,8 +117,9 @@ What is known about three.js carries over:
   mirror is drawn first, through the mirrored camera at its size, in
   linear light (blended draws blended there), each sample's run beside
   its light (premultiplied by coverage, a second target), leaving out
-  what is behind the plane (not for ShaderMaterials, which write no runs
-  either), particles, shadow catchers and the surfaces that show it.
+  what is behind the plane (custom materials call `surface()` first, then
+  clip against the plane and write runs too), particles, shadow catchers
+  and the surfaces that show it.
   Those read it where they are on the screen: the run where their ray
   meets something, else the coverage-weighted runs about it at the level
   an endless run would take, so the edge of what is mirrored blurs as it
@@ -135,31 +133,10 @@ What is known about three.js carries over:
   without a visible ground), MeshBasicMaterial (`.Basic`),
   MeshToonMaterial (`.Toon`: banded diffuse and a stepped highlight; any
   front-sided material also takes `outline_width` and `outline_color`, an
-  inverted-hull cartoon outline), or
-  ShaderMaterial: your own vertex and fragment shaders in GLSL ES (three.js's
-  GLSL 1 style with `attribute`, `varying` and `gl_FragColor`, or GLSL 3 with
-  `glsl3 = true`), with three.js's built-in uniforms (`modelMatrix`,
-  `modelViewMatrix`, `projectionMatrix`, `viewMatrix`, `normalMatrix`,
-  `cameraPosition`, `isOrthographic`, plus `instanceColor` and `instanceId`:
-  an instanced draw's instance colour, linear as three.js's, white without
-  one, and 0-based index; `modelMatrix`, `modelViewMatrix` and
-  `normalMatrix` are the instance's, and the shader's `main` runs inside
-  o3d's, which passes the instance's colour and index on to the fragment
-  stage)
-  and attributes (`position`, `normal`, `uv`), compiled by [oksl](https://github.com/defnotmid/oksl) on both
-  renderers (set `Shaders.formats` to `sdlgpu.shader_formats(&gpu)` before
-  the first shader the GPU draws; left empty, shaders compile for the
-  software renderer only). `gl_VertexID` counts from the geometry's first
-  vertex on both, as three.js's does. Fragment shaders sample textures as three.js's do: `uniform
-  sampler2D`s bound to `Material.shader_maps` by channel (`shader_map`
-  finds a sampler's by name, once), `texture` / `texture2D` at the level
-  its derivatives pick (the full mip chain, repeating), `textureLod`,
-  `texelFetch` and `textureSize`, uv up the image as with three.js's flipY;
-  an unbound sampler reads white. The output is written as the shader
-  leaves it, as light; `.Transparent` blends it, `side` culls as for any material. `projectionMatrix` maps depth to
-  0..1 (SDL_GPU's clip space) rather than WebGL's -1..1, which matters only to
-  shaders that build their own. On a morphed or skinned mesh, `position` and
-  `normal` arrive already morphed and posed by the skin's joints.
+  inverted-hull cartoon outline), or custom materials (`Material.shader`,
+  GLSL ES 3.0 `Shader_Desc` compiled by [oksl](https://github.com/defnotmid/oksl)
+  to push-block programs on both `oplatgpu` and the software renderer; see
+  [Custom Materials](#custom-materials) below).
 - Lights are AmbientLight, HemisphereLight, DirectionalLight (from
   `position` toward `target`), PointLight (`distance`, `decay`), and SpotLight
   (`position`, `target`, `distance`, `decay`, outer half-angle `angle` default
@@ -184,20 +161,14 @@ What is known about three.js carries over:
   material's flags (three.js has them on the mesh; a draw's material is its
   own). Casters draw their other side (three.js's default shadowSide) and
   morphed/skinned geometry, discarding shadow texels below `alpha_cutoff` when
-  `.Alpha_Mask` is set (cut-out shadows); ShaderMaterials cast (including
-  morphed and skinned meshes) and receive by calling
-  `shadowAt(worldPosition, worldNormal)` in their fragment shader: how lit
-  the point is by the first shadow-casting light, 0 to 1, as the standard
-  material's (normal bias, bias, the same PCF; three.js's getShadow). Its
-  map takes the shader's first sampler channel (`shader_map` finds the
-  shader's own by name). A ShaderMaterial writes light, as three.js's does
-  into its EffectComposer's render target: the frame tone maps and encodes
-  it with everything else. It finishes as the standard material does by
-  calling `fogged(color, worldPosition)` (the scene's fog, linear);
-  `toneMapping(color)` and `linearToOutputTexel(value)` are as is (a render
-  target's), kept for three.js's sources; `sRGBTransferEOTF(value)` decodes
-  an sRGB colour to linear (three.js's). These, like `shadowAt`, are
-  declared only for a shader that names them.
+  `.Alpha_Mask` is set (cut-out shadows); custom materials cast (through
+  their `position` hook when present, else plain geometry) and receive by
+  calling `shadow_at(world_pos, world_normal)` or `shadow_at(index,
+  world_pos, world_normal)` in `surface` (the product of active shadow lights,
+  or one light slot, with the same PCF). Custom materials return straight
+  linear RGBA light from `surface`, fogged with `fogged(color, world_pos)`;
+  the frame's post passes handle bloom, depth of field, tone mapping and sRGB
+  output. `srgb_to_linear` decodes an sRGB colour to linear.
 - Geometry takes the three.js parameters: `box(w, h, d, segments...)`,
   `sphere(radius, widthSegments, heightSegments, phiStart, phiLength,
   thetaStart, thetaLength)`, `plane`, `circle(radius, segments,
@@ -352,7 +323,7 @@ trail := o3d.scene_polyline(&scene, positions, colors = colors)      // a gradie
 
 // The frame's depth, to hide it behind what is nearer and for post effects
 scene.depth = true                                                   // then render as usual
-hidden := o3d.point_hidden(scene.camera, o3d.software_depth(&sw), 1920, 1080, sun_position)   // GPU: read_depth(&g, o3d_sdlgpu.depth(&g), ...)
+hidden := o3d.point_hidden(scene.camera, o3d.software_depth(&sw), 1920, 1080, sun_position)   // GPU: read_depth(&g, oplatgpu.depth(&g), ...)
 o3d.software_depth_image(&sw, far, rgba16f)                         // distance (a 1 where drawn); GPU: record_depth_into
 
 // Text and logos: a path's filled area as shapes (flattened), extruded once, drawn per frame
@@ -380,62 +351,84 @@ glyph_a := o3d.curve_set_add_words(&geos, a.data, a.origin, a.extent)   // a: ov
 run := o3d.glyph_run_geometry(&geos, []o3d.Glyph{{glyph_a, {0, 0}}, {glyph_a, {0.6, 0}}}, {1.0 / 1000, -1.0 / 1000})   // font units, y down
 append(&scene.draws, o3d.Draw{run, o3d.compose({0, 3, 0}), ink})
 
-// ShaderMaterial: compiled once (same sources, same id), uniforms per frame
-shaders: o3d.Shaders                       // kept, like geometry
-wave, errors := o3d.shader(&shaders, vertex_glsl, fragment_glsl)   // errors: []Shader_Error (code, stage, oksl's with its position); text: format_shader_errors
+// Custom material: compiled once from a Shader_Desc (GLSL ES 3.0), parameters packed per frame
+shaders: o3d.Shaders{formats = oplatgpu.shader_formats(&g)}   // omit formats (`{}`) when only using software rendering
+Wave_Params :: struct {
+	time:  f32,
+	color: o3d.Vec3,
+}
+wave, errors := o3d.shader(&shaders, {
+	params   = "float time;\nvec3 color;\n",
+	textures = {"albedo"},
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+		Vertex_Out o = vertex_out(v);
+		o.position += v.normal * (0.05 * sin(p.time + v.position.y * 6.0));
+		return o;
+	}`,
+	surface = `vec4 surface(Surface_In s, Params p) {
+		vec3 texel = tex_sample(tex(albedo), s.uv).rgb;
+		float lit = 0.25 + 0.75 * shadow_at(s.world_pos, s.normal);
+		return vec4(fogged(p.color * texel * lit, s.world_pos), 1.0);
+	}`,
+})   // errors: []Shader_Error; format_shader_errors(errors) for lines
 w := o3d.MATERIAL_DEFAULT
 w.shader = wave
-w.uniforms = o3d.scene_uniforms(&scene, {"uTime", {t}}, {"uColor", {0.3, 0.8, 0.4}})
-w.shader_maps[o3d.shader_map(&shaders, wave, "map")] = earth   // its `uniform sampler2D map`
-// shadows in it: `float lit = max(dot(n, sunDir), 0.0) * shadowAt(vWorld, n);` (the first shadow light's)
-// it writes light, fogged as the standard material: `gl_FragColor = vec4(fogged(c, vWorld), 1.0);`
+w.params = o3d.scene_params(&scene, Wave_Params{time = t, color = {0.3, 0.8, 0.4}})
+w.shader_maps[o3d.shader_texture(&shaders, wave, "albedo")] = earth
 append(&scene.draws, o3d.Draw{o3d.sphere(&geos, 1), o3d.compose(), w})
 
 // GPU (o3d/oplatgpu): borrows the host's gpu.Device (one per process), or makes one
-og: oplatgpu.GPU
-oplatgpu.init(&og, device)
-oout := oplatgpu.target(&og, 1920, 1080)
-oplatgpu.render(&og, &scene, &geos, &shaders, oout, 1920, 1080, &rec, &textures)   // or nil rec: submit and wait
+g: oplatgpu.GPU
+oplatgpu.init(&g, device)
+out := oplatgpu.target(&g, 1920, 1080)
+oplatgpu.render(&g, &scene, &geos, &shaders, out, 1920, 1080, &rec, &textures)   // or nil rec: submit and wait
 // The host begins and submits `rec`. o3d keeps a pointer to each recorder it recorded into, so
 // it stays at its address until it is submitted (or destroyed) and then
-// oplatgpu.recorders_resolve(&og), or any other call taking &og, has returned.
-// `oout` is written by a copy: barrier before sampling it. ShaderMaterials aren't drawn here
-// yet (o3d's material API replaces them); prepare/record, record_depth_into,
-// texture_set_external (a gpu.Texture) and record_motion_blur work as sdlgpu's below.
-oplatgpu.destroy(&og)   // after every Job and Motion_Tables, with no recorder left open
-
-// GPU (o3d/sdlgpu, until onimite moves off it): borrows the host's SDL_GPU device, or makes a headless one
-g: o3d_sdlgpu.GPU
-o3d_sdlgpu.init(&g, device)
-out := o3d_sdlgpu.target(&g, 1920, 1080)
-o3d_sdlgpu.render(&g, &scene, &geos, &shaders, out, 1920, 1080, cmd, &textures)   // or nil cmd: submit and wait
+// oplatgpu.recorders_resolve(&g), or any other call taking &g, has returned.
+// `out` is written by a copy: barrier before sampling it.
+oplatgpu.destroy(&g)   // after every Job and Motion_Tables, with no recorder left open
 
 // A texture whose pixels change every frame (a video) and are already on the GPU:
 clip := o3d.texture_add_external(&textures, 1280, 720)   // once; a map like any other
-o3d_sdlgpu.texture_set_external(&g, &textures, clip, frame_texture)   // before each render that draws it
+oplatgpu.texture_set_external(&g, &textures, clip, frame_texture)     // before each render that draws it
 o3d.software_set_external(&sw, clip, frame_pixels, 1280, 720)         // the software renderer's: RGBA8 in memory
-// The frame's depth as distance into the host's RGBA16F image, after record in the same command buffer
-depth_img := o3d_sdlgpu.depth_image_target(&g, 1920, 1080)
-o3d_sdlgpu.record_depth_into(&g, &g.job, depth_img, far, cmd)       // a scene with Scene.depth
+// The frame's depth as distance into the host's RGBA16F image, after record in the same recorder
+depth_img := oplatgpu.depth_image_target(&g, 1920, 1080)
+oplatgpu.record_depth_into(&g, &g.job, depth_img, far, &rec)          // a scene with Scene.depth
 
 // Recorded at a point of the host's own command stream, where nothing may be made:
-job: o3d_sdlgpu.Job                         // kept per view, reused every frame
-o3d_sdlgpu.prepare(&g, &job, &scene, &geos, &shaders, 1920, 1080, &textures)   // makes and uploads (submits its own copies)
-o3d_sdlgpu.record(&g, &job, out, cmd)      // later, in the host's command buffer: passes only
-
-// A device one thread presents on and others use: what is released waits in a table of yours
-retired: o3d_sdlgpu.Retired
-o3d_sdlgpu.init(&g, device, &retired)
-o3d_sdlgpu.retired_release(device, &retired)   // on the presenting thread, between its presents
-o3d_sdlgpu.destroy(&g)                         // pushes what it held into the table
-o3d_sdlgpu.retired_release(device, &retired)
-o3d_sdlgpu.retired_destroy(&retired)
+job: oplatgpu.Job                         // kept per view, reused every frame
+oplatgpu.prepare(&g, &job, &scene, &geos, &shaders, 1920, 1080, &textures)   // makes and uploads (submits its own copies)
+oplatgpu.record(&g, &job, out, &rec)      // later, in the host's recorder: passes only
 
 // CPU: the same pixels, rows banded on the caller's thread pool
 sw: o3d.Software
 pixels := o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, pool, &textures)
 // or into the host's own image, with no copy: o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, pool, &textures, out = image_pixels)
 ```
+
+## Custom materials
+
+Custom materials use one GLSL ES 3.0 authoring model (`Shader_Desc`) that oksl compiles eagerly into push-block pipelines (4 variants without `position`, 8 with `position`: `Main`, `Mirror`, plus `Shadow` and `Velocity`, each for unskinned and skinned geometry) shared by `oplatgpu` and the software renderer. Set `shaders.formats = oplatgpu.shader_formats(&g)` before compiling shaders the GPU will draw; `{}` compiles for the CPU only.
+
+- **`Shader_Desc` (five strings):**
+  - `params`: GLSL struct body fields of `Params` (`struct Params { ... };`). Leave empty for 0 parameter bytes. Allowed types: `float`, `int`, `uint`, `vec2..4`, `ivec2..4`, `uvec2..4`, `mat2`, `mat3`, `mat4`, fixed-size arrays, and helper structs declared inside `params`. `bool`, pointers, and texture/sampler handles are disallowed (`Shader_Error_Code.Bad_Params`).
+  - `varyings`: optional vertex-to-fragment outputs declared once using `varying` (e.g. `varying vec3 v_view; flat varying int v_face;`). Requires a `position` function (`.Varyings_Without_Position`) and `varying` on declarations (`.Varyings_Missing_Keyword`).
+  - `textures`: optional list of custom fragment texture names (at most `SHADER_MAPS = 16`, valid unique GLSL identifiers). Bound per material in `Material.shader_maps[o3d.shader_texture(&shaders, id, name)]`. Unbound slots read opaque white `{1, 1, 1, 1}`.
+  - `position`: optional `Vertex_Out position(Vertex_In v, Params p)` (plus helpers). `Vertex_In` provides morphed/skinned `position` and `normal`, `uv`, `uv1`, linear `color`, `vertex_id` (0-based within the draw's geometry), `instance_id`, `instance_color`, `model`, `normal_matrix`, active-pass `view`, `proj`, `view_proj`, `camera_pos`, and `orthographic` (including the light's camera during `Shadow` passes). Call `vertex_out(v)` for defaults; set `o.clip_position` and `o.use_clip = true` for a custom clip position (still feeding `o.position`/`o.normal` for world space). For motion blur (`Camera.shutter > 0`), the velocity pass invokes `position()` twice: once for the current pose/params and once for `opened` pose and `scene_set_draw_opened_params`.
+  - `surface`: required `vec4 surface(Surface_In s, Params p)` returning **straight** (unpremultiplied) linear RGBA light. `Surface_In` provides `world_pos`, unit `normal`, `uv`, `uv1`, linear `color`, `front_facing`, `frag_coord`, `instance_id`, `instance_color`, `camera_pos`, `view_dir` (orthographic-aware), `view`, `proj`, `view_proj`, `orthographic`, and `resolution`. Standard fragment ops (`dFdx`, `dFdy`, `fwidth`, `discard`) work directly; in mirror passes `surface()` runs before clip-plane discard.
+- **Parameters (`Param_Range` and packing):**
+  - Custom parameter data lives in `Scene.param_bytes` and is referenced by `Material.params` (`Param_Range{offset, size}`, 16-byte aligned offsets).
+  - Pack Odin structs matching `Params` layout with `o3d.scene_params(&scene, val)` (verified once via `o3d.shader_params_check(&shaders, id, My_Params)`), raw slices with `o3d.scene_params_bytes`, or dynamic named `Param` values with `o3d.scene_pack_params` / `o3d.scene_pack_opened_params`. Inspect reflected fields/sizes via `o3d.shader_params` and `o3d.shader_params_size`.
+- **Fragment helpers:**
+  - `tex(name)` -> `texture2D`, plus `tex_sample(t, uv)`, `tex_sample_lod(t, uv, lod)`, `tex_sample_grad(t, uv, dx, dy)`, `tex_fetch(t, p, lod)` (all using o3d's bottom-left UV origin), and `tex_size(t, lod)` (rejected in `position`).
+  - `shadow_at(world_pos, world_normal)` (product of active shadow lights) and `shadow_at(index, world_pos, world_normal)` (single caster `0..3`; triggers shadow frustum inclusion automatically).
+  - `fogged(color, world_pos)` (scene `.Linear` or `.Exp2` fog in linear space) and `srgb_to_linear(c)`.
+- **Rules:**
+  - `shader(&shaders, desc)` deduplicates by `Shader_Desc`; failed shaders return a non-zero `Shader_Id` with `shader_get(&shaders, id) == nil` and mapped `Shader_Error`s referencing your section/line numbers.
+  - Draws whose `Param_Range` (or opened `Param_Range`) has `size != shader_params_size`, is out of bounds, or has `offset % 16 != 0` are cleanly skipped. Shaders with empty `params` accept default `Param_Range{}`.
+  - Only `side` and blend flags (`.Transparent`, `.Additive`) apply alongside `params` and `shader_maps`; opaque draws force alpha `1.0`, `.Transparent` premultiplies and blends over, and `.Additive` adds.
+  - Built-in identifiers `main` (`.Reserved_Main`) and built-in varyings (`v_world`, `v_normal`, `v_color`, `v_instance_id`, `v_instance_color`, `v_uv`, `v_uv1`, `v_opened` -> `.Reserved_Name`) cannot be redeclared.
 
 o3d imports oksl as `deps:oksl`, ocurves' core-only curves package as
 `deps:ocurves`, oicut's image package (texture decoding, PNG writing)
@@ -445,27 +438,23 @@ as `deps:oicut/image` and, in `o3d/oplatgpu`, oplat's GPU API as
 [oicut](https://github.com/defnotmid/oicut) and
 [oplat](https://github.com/defnotmid/oplat) next to o3d, and builds pass
 `-collection:deps=..` (the directory holding them). There is no shader
-toolchain: oksl compiles `shaders/` at load, with ocurves' `curves.GLSL`
+toolchain: oksl compiles `shaders/push/` at load, with ocurves' `curves.GLSL`
 for exact shapes. o3d does not compile against an ocurves whose words
 have another layout (`curves.FORMAT`; each o3d tag names the ocurves it
 needs), where its shapes would draw garbage.
 
-- `odin test . -collection:deps=..`, `odin test oplatgpu -collection:deps=..`
-  and `odin test sdlgpu -collection:deps=..`: the CPU and GPU tests. A GPU
-  test fails without a device unless `O3D_NO_GPU=1` (CI without a GPU; macOS,
-  below, for sdlgpu).
-- `odin run tools/gpu_check -collection:deps=.. [-- [-oplat] [-compare baseline.txt] [-light] [out_dir]]`:
-  every GPU-vs-software parity case (`PARITY_CASES`) on the main thread, by
-  PSNR, optionally saving both frames, then the external texture, prepared
-  jobs, depth and depth image checks. On macOS this is the GPU check: SDL's
-  Metal driver needs the main thread, which `odin test` does not give.
-  `-compare` takes an earlier run's output, saved as it printed (`gpu_check >
-  baseline.txt`) on the same device, and fails as well when a case drops more
-  than 3 dB below its PSNR there or a case or check in it is missing from the run.
-  `-oplat` checks `o3d/oplatgpu` instead of sdlgpu, leaving out the cases that
-  draw ShaderMaterials; `-light` also writes each case's frame light before
-  the output pass, from the GPU and the software renderer, as raw floats
-  (with an `out_dir`).
+- `odin test . -collection:deps=..` and `odin test oplatgpu -collection:deps=..`:
+  the CPU and GPU tests. A GPU test fails without a device unless
+  `O3D_NO_GPU=1` (CI without a GPU).
+- `odin run tools/gpu_check -collection:deps=.. [-- [-compare baseline.txt] [-light] [out_dir]]`:
+  every GPU-vs-software parity case (`PARITY_CASES`, 49 scenes including custom
+  materials) on the main thread by PSNR, optionally saving both frames, then the
+  external texture, prepared jobs, depth and depth image checks (53 checks total).
+  On macOS this is run directly on the main thread. `-compare` takes an
+  earlier run's output saved as printed on the same device and fails if a case
+  drops more than 3 dB below its baseline PSNR or if any check is missing.
+  `-light` also writes each case's frame light before the output pass as raw
+  floats (with an `out_dir`).
 - `odin run bench -collection:deps=.. -o:speed`: the zero-allocation
   software benchmark; `odin run demo -collection:deps=.. -- out_dir`: a
   test scene both ways to PNGs.
@@ -551,9 +540,9 @@ needs), where its shapes would draw garbage.
   matrix node's decomposed first), and material rows hide, re-flag or
   replace every primitive of their material. Morphs (up to
   `MAX_MORPH_TARGETS = 8` active non-zero targets per draw) are applied before skinning in
-  `shaders/o3d.vert` (reading the `Morph_Delta` storage buffer by
+  `shaders/push/o3d.vert` (reading the `Morph_Delta` storage buffer by
   `gl_VertexID`) on both renderers, the shadow and depth passes included,
-  and on the CPU before a `ShaderMaterial`'s vertex stage. A failed load returns a `Gltf_Error` with
+  and before a custom material's `position` hook. A failed load returns a `Gltf_Error` with
   `GLTF_ERROR_TEXT` for messages. If `extensionsRequired` names an extension
   o3d does not implement, loading fails with
   `Gltf_Error.Unsupported_Extension` and records the extension name in
@@ -666,20 +655,16 @@ needs), where its shapes would draw garbage.
   samples).
 - **Shader contract:** the shaders' blocks are Odin structs
   (`Draw_Block`, `Material_Block`, `Frame_Block`, `Post_Block` and the
-  passes'). In the push-block form (`shaders/push/`, `shading_push.odin`,
-  which the software renderer runs) the GLSL's structs are written from
-  them and read where they are, through the push block's addresses
-  (`Push`, `Pass_Push`), with the textures' and samplers' handles in the
-  blocks; every compile checks oksl's layout of each against Odin's. In
-  sdlgpu's form (`shaders/`, until sdlgpu goes) they are declared from
-  their fields as uniforms (`u_<field>`); a
-  variant keeps the fields it reads (oksl's layout) and a field table
-  copies them from the struct. `Shading_Flag`s become `FLAG_*` defines,
-  the frame's lights and shadows code generated per variant, and the
-  constants both sides use (`FOCUS_TILE`, `MOTION_FAR`, `Tone_Mapping`'s
-  values) come from Odin in the prelude.
-- **Shading** is one program, `shaders/o3d.frag`, which oksl compiles
-  for the GPU and its interpreter runs on the CPU: Lambert diffuse plus GGX specular with Smith
+  passes'). Every shader uses the push-block form (`shaders/push/`,
+  `shading_push.odin`, `Layout.Oplat`): GLSL structs are declared from
+  the Odin definitions and read through push-block addresses (`Push`,
+  `Pass_Push`), with textures' and samplers' handles in the blocks; every
+  compile checks oksl's layout of each against Odin's via `push_check`.
+  `Shading_Flag`s become `FLAG_*` defines, the frame's lights and shadows
+  code generated per variant, and the constants both sides use (`FOCUS_TILE`,
+  `MOTION_FAR`, `Tone_Mapping`'s values) come from Odin in the prelude.
+- **Shading** is one program, `shaders/push/o3d.frag`, which oksl compiles
+  for the GPU and its interpreter/JIT runs on the CPU: Lambert diffuse plus GGX specular with Smith
   correlated visibility and Schlick Fresnel, plus equirectangular
   environment lighting (`scene.environment`, `scene.environment_intensity`)
   and background (`scene.background`, `scene.background_intensity`,
@@ -690,7 +675,7 @@ needs), where its shapes would draw garbage.
   `linear(fog.color)`), written as light; the frame's pixels then through
   `tone_map` (`None`, `Linear`, `Reinhard`, `Cineon`, `ACES_Filmic`, `AgX`,
   `Neutral` with `tone_mapping_exposure`) and sRGB encoding, once each
-  (`shaders/post.frag`'s output pass). When a texture is used as `scene.environment` (or blurred
+  (`shaders/push/post.frag`'s output pass). When a texture is used as `scene.environment` (or blurred
   `scene.background`), the texture has derived maps, as it has mipmaps: a
   GGX-prefiltered radiance mip chain (roughness 0..1) and a
   cosine-convolved diffuse irradiance map in `Textures`, sampled alike by
@@ -704,13 +689,13 @@ needs), where its shapes would draw garbage.
   made in float, both renderers read it linear (RGBA16F on the GPU), so a
   sun far past 1 lights as one and tone mapping takes it down. Standard
   material maps read an HDR texture's values as they would encoded colour;
-  HDR is for environments, backgrounds and ShaderMaterials. `sky_texture`
+  HDR is for environments, backgrounds and custom materials. `sky_texture`
   bakes three.js's Sky (Preetham's daylight with the sun's disc, `Sky`,
   `SKY_DEFAULT`, `sky_radiance` per direction) into such a texture, for
   the background and, prefiltered, the environment (three.js draws it as
   a mesh and bakes it with PMREMGenerator).
   The tests compare the two renderers.
-- **Bloom (`bloom.odin`, `shaders/post.frag`'s `BLOOM_*` passes):** `scene.bloom` (`threshold`,
+- **Bloom (`bloom.odin`, `shaders/push/post.frag`'s `BLOOM_*` passes):** `scene.bloom` (`threshold`,
   `strength`, `radius`, as ovg's `.Bloom` filter's, so the same numbers give the
   same glow on a 2D layer and a 3D frame) works on the frame's linear light, after
   its motion blur and before its depth of field and tone mapping: each pixel's
@@ -719,15 +704,15 @@ needs), where its shapes would draw garbage.
   a Gaussian with `radius` as its sigma on the level where that is a few texels.
   It joins the light where that is tone mapped, so no pass at the frame's size is
   added; light over nothing gives the pixel coverage. Both renderers run the same passes.
-- **Motion blur (`motion_blur.odin`, `shaders/post.frag`'s `MOTION_*` passes):** the
+- **Motion blur (`motion_blur.odin`, `shaders/push/post.frag`'s `MOTION_*` passes):** the
   frame's depth pass writes, beside its depth, each pixel's velocity (its
   place now less where its surface was at the shutter's opening, in
   pixels: both clip positions interpolated and divided per pixel, the
   opened one through the camera then and the draw then; nothing where it
   was behind the camera) and nearness (-ln of its distance); where nothing
-  is drawn, the far plane moving with the camera. A ShaderMaterial's depth
-  is its own vertex stage's, and its position at the opening the same
-  stage run again by oksl's tap with its uniforms then (`Shader.depth`).
+  is drawn, the far plane moving with the camera. A custom material with
+  `position()` runs its hook twice in the velocity pass (current pose/params
+  and opened pose/`params_opened`).
   The filter follows McGuire et al. 2012's tiles (each tile of `max_blur`
   pixels its longest velocity, found rows then columns, then the longest
   about it) and gathers 15 taps across
@@ -752,7 +737,7 @@ needs), where its shapes would draw garbage.
   camera-facing quad
   (farthest first unless `.Additive`) with a row in the frame's sprite
   table, which both renderers read per quad as exact shapes read their
-  curve tables (`shaders/o3d.frag`'s sprite entry). The material's `color_map` is the sprite and its colour and
+  curve tables (`shaders/push/o3d.frag`'s sprite entry). The material's `color_map` is the sprite and its colour and
   opacity multiply the row's; drawn unlit, blended or added
   (`.Additive`), fogged and tone mapped; `softness` fades a particle over
   that distance before the frame's depth (soft particles), which is then
@@ -794,15 +779,15 @@ needs), where its shapes would draw garbage.
   greater. A float's precision is densest near 0, so far surfaces keep
   theirs: layers 0.005 apart 200 units out with near 1 and far 40000 no
   longer fight (`far_layers`, `test_depth_precision`), and `near` needs no
-  tuning. The frame's depth, `camera_project`'s depth and a ShaderMaterial's
-  `projectionMatrix` and `gl_FragCoord.z` follow it; `view_depth`,
+  tuning. The frame's depth, `camera_project`'s depth and a custom material's
+  `v.proj` and `s.frag_coord.z` follow it; `view_depth`,
   `point_hidden` and `software_depth_image` turn it into distances as before.
 - **Blending:** `blend_of(material)` is a draw's `Blend`: `.Opaque`
   (depth written), `.Cut` (the same, for `.Alpha_Mask`: only its shader may
   discard, since that costs a tile-based GPU its hidden-surface removal even
   where nothing is cut), `.Over` (blended: transparent with some alpha) or `.Add`
   (`.Additive`, three.js's AdditiveBlending: the light times its opacity
-  added, for any material: meshes, ShaderMaterials (SRC_ALPHA, ONE), shapes,
+  added, for any material: meshes, custom materials (SRC_ALPHA, ONE), shapes,
   lines, particles), in the frame's light (half floats, as both renderers
   keep each sample). Blended and added draws come after the opaque ones,
   depth tested, not written; the GPU's pipelines are indexed by it.
@@ -812,8 +797,8 @@ needs), where its shapes would draw garbage.
   transparent material then blends). glTF's COLOR_0 sets it; `scene_points`,
   `scene_line_segments` and `scene_polyline` take colours, which lines and
   points carry onto their quads (a segment's ends' colours along it).
-  ShaderMaterials do not read them yet. Points of their own sizes are
-  particles.
+  Custom materials receive linear vertex colour in `v.color` and `s.color`.
+  Points of their own sizes are particles.
 - **Premultiplied colour maps:** `.Premultiplied_Color_Map` says the
   `color_map`'s colour is already multiplied by its alpha (a canvas's, an
   image rendered on the GPU): both renderers divide it out after
@@ -823,16 +808,16 @@ needs), where its shapes would draw garbage.
   frame's depth through their shadow pass, from the camera at the frame's
   size: per pixel, the depth they test (reversed: 1 near, 0 far, 0 where nothing is,
   `camera_project`'s depth for a point) of the nearest opaque draw at the
-  pixel's centre (blended draws let what is behind show; ShaderMaterials
-  with their plain geometry, alpha masks cut). `software_depth` gives the
-  software renderer's; `o3d_sdlgpu.depth` / `job_depth` a sampleable R32F
+  pixel's centre (blended draws let what is behind show; custom materials
+  use their `position` hook when present, else plain geometry; alpha masks cut). `software_depth` gives the
+  software renderer's; `oplatgpu.depth` / `job_depth` a sampleable R32F
   texture for the host's own passes and `read_depth` its values;
   `point_hidden` says whether it hides a world point (the four texels
   around it, the farthest kept, so a point on a drawn surface is not hidden
   by it; `bias` for points a little inside one). gpu_check
   compares the two (all but 0 to 2 texels in some 30000 within 3e-6).
-  `o3d_sdlgpu.record_depth_into` draws it as distance into the host's
-  RGBA16F image (`depth_image_target`, in the same command buffer after
+  `oplatgpu.record_depth_into` draws it as distance into the host's
+  RGBA16F image (`depth_image_target`, in the same recorder after
   `record`, with no readback): rgb the distance along the camera's axis
   (`view_depth`, world units) and a 1 where something was drawn; rgb the
   given `far` and a 0 where nothing was. `software_depth_image` makes the same from
@@ -840,13 +825,13 @@ needs), where its shapes would draw garbage.
   compares them (within 1e-3 relatively).
 - **External textures:** `texture_add_external` adds a `Textures` entry
   with no texels, for pixels the host already has on the GPU and changes
-  every frame (a video's frames). `o3d_sdlgpu.texture_set_external` binds
+  every frame (a video's frames). `oplatgpu.texture_set_external` binds
   the host's texture to it for the renders that follow: same device,
-  `.SAMPLER` usage, RGBA with sRGB-encoded bytes in a UNORM format (as an
+  `.Sampled` usage, RGBA with sRGB-encoded bytes in a UNORM format (as an
   image's), sampled at its own mip levels (none unless the host makes
   them). The binding is for that table only (a remade table's reused ids
   sample white), the host's texture is never released by o3d, and the host
-  unbinds (nil) before releasing it. The software renderer's counterpart
+  unbinds (`0`) before releasing it. The software renderer's counterpart
   is `software_set_external`: the host's RGBA8 pixels in memory (the same
   bytes, rows from the top), read as the GPU reads an unmipped texture
   (bilinear at its level 0), kept by the host while bound; unbound, an
@@ -856,31 +841,15 @@ needs), where its shapes would draw garbage.
   (a 2D canvas's ordered pass, where creating a GPU resource may submit)
   calls them itself: `prepare` makes everything the scene's render needs
   (frame targets, the job's shadow maps and per-frame buffers, the tables'
-  mirrors, ShaderMaterials' pipelines) and uploads what is new in a
-  command buffer it submits; `record` records the shadow passes, the main
-  pass and the copy into the host's command buffer, making nothing. A
+  mirrors, custom shaders' pipelines) and uploads what is new in an internal
+  recorder it submits; `record` records the shadow passes, the main
+  pass and the copy into the host's `gpu.Recorder`, making nothing. A
   frame's several views each prepare a job first and record later, in any
   order, once per prepare. Jobs share the GPU's mirrors of the tables (the
   jobs prepared together draw from the same tables; a prepare on other
   tables starts the mirrors over, and an earlier job then records
   `.Not_Prepared`) and its frame targets (grown to the largest job); each
   job has its own shadow maps and per-frame buffers.
-- **A device shared across threads:** SDL's release of a texture or buffer
-  frees its container at once, while a presenting submit on another thread
-  may be writing into that container (Vulkan's defragmenter), which corrupts
-  the heap. So a host that presents on one thread and prepares on another
-  gives `init` a `Retired` table of its own: every texture and buffer the
-  GPU gives up waits there, and the presenting thread
-  calls `retired_release` between its presents (on a device with no window
-  every submit defragments, so there it must not overlap any thread's
-  submit). What waits keeps its memory, so a table must be released
-  regularly, including after the GPU's `destroy`; a GPU that made its own
-  device empties the table before destroying it.
-  Pipelines, samplers and shaders are released at once, having no memory for
-  the defragmenter to move, and so are transfer buffers: SDL gives each its
-  own allocation, which the defragmenter never picks, so holding them would
-  only keep a read's memory. With no table (the default) everything is
-  released at once, as is right for a device one thread uses.
 - **GPU targets:** the light (RGBA16F, multisampled), its resolve, the
   depth and the output (RGBA8) targets only grow, to the largest frame
   drawn; every pass of a frame (the mirror's, the transmission snapshot's,
@@ -901,7 +870,7 @@ needs), where its shapes would draw garbage.
   (tested). Triangles are a structure of arrays, as counting and listing
   read only their row spans. Vertices stay interleaved: the GPU reads them
   as one buffer and the rasterizer gathers whole vertices by index.
-- **Shadows** (shadow.odin) are drawn first for up to `MAX_SHADOWS = 4`
+- **Shadows** (`shadow.odin`) are drawn first for up to `MAX_SHADOWS = 4`
   shadow-casting directional (orthographic) or spot (perspective) lights
   (`frame_shadows`, a fitted directional camera from the draws' bounding
   spheres, `fit_shadows`): the casters' depth from each light
@@ -913,14 +882,14 @@ needs), where its shapes would draw garbage.
   light's direct light by `shadow_factor` (with perspective divide `c.xyz /
   c.w`): a 3x3 grid of bilinear depth comparisons (a 4x4 block of texels
   weighed 1 - f, 1, 1, f per axis), edges repeated, outside the light's view
-  lit. Both renderers run it (`shadow_factor` in `shaders/o3d.frag`).
+  lit. Both renderers run it (`shadow_factor` in `shaders/push/o3d.frag`).
 - **Order:** draws whose bounding sphere (the geometry's radius plus
   `(sum |w_t|) * morph_radius`, scaled with the draw, or covering the posed
-  joints for a skinned draw) is outside the view, or whose shader failed,
-  are skipped; then opaque and alpha-masked draws as listed, then blended
-  ones (transparent with opacity under 1, a transparent ShaderMaterial, or
-  a transparent exact shape) farthest first, without writing depth
-  (`draw_order`, shared by both renderers).
+  joints for a skinned draw) is outside the view, or whose shader failed or
+  carries an invalid/unaligned `Param_Range`, are skipped; then opaque and
+  alpha-masked draws as listed, then blended ones (transparent with opacity
+  under 1, a transparent custom material, or a transparent exact shape)
+  farthest first, without writing depth (`draw_order`, shared by both renderers).
 - **Exact shapes and text (`curve.odin`):** a path's contours go to
   ocurves' builder as they are (`builder_add_contours`) (cubics split into quadratics within a
   tolerance), which builds the shape's block of 32-bit words (monotone
@@ -932,7 +901,7 @@ needs), where its shapes would draw garbage.
   word, the top bit for even-odd), and the GPU mirrors it as one storage
   buffer. The geometry is a `.Curves` quad per glyph (an exact shape is a
   run of one) over its set's bounds, `uv1` the shape coordinate; the
-  fragment finds its quad's entry by the quad (`shaders/o3d.vert` passes
+  fragment finds its quad's entry by the quad (`shaders/push/o3d.vert` passes
   `gl_VertexID` / 4 flat, the draw's vertices counted from its first, as
   morphed draws' are).
   Each frame `expand_draws` grows each quad
@@ -951,34 +920,22 @@ needs), where its shapes would draw garbage.
   renderers run the same code (ocurves' `curves.GLSL`). The shadow pass keeps texels whose
   centre is inside. Coverage by sample writes depth and needs no sorting;
   coverage by area blends, so it is drawn with the blended draws. Shapes are flat in their
-  XY plane (the quad grows along x and y); a ShaderMaterial draws the bare
+  XY plane (the quad grows along x and y); a custom material draws the bare
   quad.
-- **Shaders:** all are GLSL compiled at load by oksl, which is plain Odin
-  in the binary (no external toolchain), to the GPU device's format
-  (SPIR-V for Vulkan, MSL for Metal, DXBC for Direct3D 12; `Shader_Formats`)
-  and to programs its CPU interpreter runs. o3d's
-  own (`o3d.vert`, `o3d.frag`, `o3d_depth.frag`, `post.frag` and
-  the fullscreen passes) are in two forms while o3d moves to oplat's
-  `gpu/`: `shaders/push/`, oplat's push-block form (oksl's `Layout.Oplat`),
-  which the software renderer runs (`Programs.push`), and `shaders/`,
-  SDL_GPU's, which sdlgpu runs until it goes; the software renderer's
-  frames are the same as from `shaders/`. They are compiled per variant (`Programs`,
-  `program_get`): one per `Program_Key` (the material's flags, uv sets and
-  layer maps; the entry: main, cut, mirror, sprite, curves; mesh, skinned
-  or quads; the frame's light kinds, shadows, environment and fog), the
-  first time a draw needs it, its values staying uniforms.
-  ShaderMaterials' table (`Shaders`) keeps each compiled
-  pair by id with what it reads, found once: the built-ins' block offsets
-  per stage, the attributes' locations, the varyings' floats and the flat
-  ones as a list. `BUILTINS` and `VERTEX_ATTRIBUTES` make three.js's
-  prelude for each stage and say what to fill; `shader_blocks` writes every
-  custom draw's uniform bytes once a frame, which the GPU pushes and the
-  software renderer runs on. A shader that fails is kept with its errors
-  (values: `Shader_Error`, oksl's diagnostics or o3d's own, whose operands
-  live with the failed pipeline, also kept) and its draws left out by both
+- **Shaders:** all are GLSL ES 3.0 compiled at load by oksl (`Layout.Oplat`,
+  push-block form), which is plain Odin in the binary (no external
+  toolchain), to the GPU device's format (SPIR-V for Vulkan, MSL for Metal;
+  `Shader_Formats`) and to programs its CPU JIT /
+  interpreter runs. Built-in variants (`shaders/push/o3d.vert`,
+  `shaders/push/o3d.frag`, `shaders/push/o3d_depth.frag`,
+  `shaders/push/post.frag` and the fullscreen passes) are compiled lazily per
+  `Program_Key` (`Programs`, `program_get`). Custom materials (`Shaders`)
+  are compiled eagerly by `shader(&shaders, desc)` into 4 or 8 variants; a
+  shader that fails keeps its mapped errors (`Shader_Error`, pointing back
+  to the user's section and line) and its draws are left out by both
   renderers; `shader_find` looks one up without making it.
 - **Software shading:** a chunk runs its draw's vertex stage (its
-  variant's or its ShaderMaterial's) once over the vertices it uses, and a
+  variant's or its custom shader's) once over the vertices it uses, and a
   triangle's corners keep the outputs its fragment stage reads (oksl's
   reflection lists them; `Corner_Floats`), divided by w except flat ones. A
   band shades a run of one draw's triangles as 2x2 quads (helper lanes for
@@ -1020,8 +977,8 @@ For onimite:
    (unbevelled first; a bevelled cap is an offset outline). Opaque caps
    draw by sample, which equals the mesh, so this waits on a need.
 
-Metal: checked on an Apple Silicon Mac (macOS 27), last with the shader
-instanced draws: `tools/gpu_check` passes all 52 cases (the parity cases, external
-textures, prepared jobs, depth and depth image), and onimite's notarized
-macOS release draws its 3D examples on Metal as on the CPU.
+Metal: checked on an Apple Silicon Mac (macOS 27) with `oplatgpu` and
+`MTL_SHADER_VALIDATION=1`: `tools/gpu_check` passes all 53 cases (the parity
+cases including custom materials, external textures, prepared jobs, depth and
+depth image).
 

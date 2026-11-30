@@ -15,36 +15,32 @@ Parity_Case :: parity.Parity_Case
 parity_assets_destroy :: parity.parity_assets_destroy
 test_scene :: parity.test_scene
 
-// Draws a built-in case on both renderers: PSNR between their frames and
-// premultiplied RGBA8 pixels (caller deletes). Returns `skipped = true` without
-// drawing if the case builds any ShaderMaterial. When `gpu_light` / `cpu_light`
+// Draws a case on both renderers: PSNR between their frames and
+// premultiplied RGBA8 pixels (caller deletes). When `gpu_light` / `cpu_light`
 // are non-nil, reads back the resolved pre-output linear light as `[4]f32`.
-parity_check :: proc(g: ^GPU, c: Parity_Case, gpu_light: ^[][4]f32 = nil, cpu_light: ^[][4]f32 = nil) -> (psnr: f64, gpu_px, cpu_px: []u8, skipped: bool, err: string) {
+parity_check :: proc(g: ^GPU, c: Parity_Case, gpu_light: ^[][4]f32 = nil, cpu_light: ^[][4]f32 = nil) -> (psnr: f64, gpu_px, cpu_px: []u8, err: string) {
 	a := Parity_Assets{shaders = {formats = shader_formats(g)}}
 	defer parity_assets_destroy(&a)
 	if e := c.build(&a); e != "" {
-		return 0, nil, nil, false, fmt.tprintf("%s: %s", c.name, e)
-	}
-	if parity.has_custom_shader(&a) {
-		return 0, nil, nil, true, ""
+		return 0, nil, nil, fmt.tprintf("%s: %s", c.name, e)
 	}
 	w, h := u32(c.width), u32(c.height)
 	out := target(g, w, h)
 	defer if out != 0 do gpu.texture_destroy(g.device, out)
 	if e := render(g, &a.scene, &a.geos, &a.shaders, out, w, h, textures = &a.textures); e != nil {
-		return 0, nil, nil, false, fmt.tprintf("%s: GPU render: %v", c.name, e)
+		return 0, nil, nil, fmt.tprintf("%s: GPU render: %v", c.name, e)
 	}
 	if gpu_light != nil {
 		l, lerr := read_light(g, w, h)
 		if lerr != nil {
-			return 0, nil, nil, false, fmt.tprintf("%s: read_light: %v", c.name, lerr)
+			return 0, nil, nil, fmt.tprintf("%s: read_light: %v", c.name, lerr)
 		}
 		gpu_light^ = l
 	}
 	rerr: o3d.Error
 	gpu_px, rerr = read(g, out, w, h)
 	if rerr != nil {
-		return 0, nil, nil, false, fmt.tprintf("%s: read: %v", c.name, rerr)
+		return 0, nil, nil, fmt.tprintf("%s: read: %v", c.name, rerr)
 	}
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)

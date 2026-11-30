@@ -10,11 +10,11 @@ import curves "deps:ocurves"
 
 import o3d ".."
 // GPU-vs-software parity: scenes that cover shading paths (standard
-// materials and lights, ShaderMaterials, shadows, textures, environment
-// lighting and background, an animated glTF model), each drawn by both a GPU
-// backend and the software renderer and compared by PSNR. Backend test suites
-// run them under `odin test`; `tools/gpu_check` runs either `sdlgpu` (default)
-// or `oplatgpu` (`-oplat`) on the main thread and compares against saved baselines.
+// materials and lights, custom materials, shadows, textures, environment
+// lighting and background, an animated glTF model), each drawn by both `oplatgpu`
+// and the software renderer and compared by PSNR. Backend test suites
+// run them under `odin test`; `tools/gpu_check` runs `oplatgpu` on the main
+// thread and compares against saved baselines.
 
 PARITY_MIN_PSNR :: 32
 
@@ -83,6 +83,7 @@ PARITY_CASES := [?]Parity_Case {
 	{"vertex_id", 240, 180, build_vertex_id},
 	{"instances", 240, 180, build_instances},
 	{"instances_motion", 240, 180, build_instances_motion},
+	{"custom_discard", 240, 180, build_custom_discard},
 }
 
 // Two-sided surfaces, lit on the side the eye sees: planes from behind (smooth,
@@ -205,36 +206,23 @@ build_alpha_map :: proc(a: ^Parity_Assets) -> string {
 	return ""
 }
 
-MAPS_FLOOR_VERT :: `varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}`
-// GLSL 1 texture2D at the level its derivatives pick: a floor receding
-// far enough to sample several mip levels.
-MAPS_FLOOR_FRAG :: `uniform sampler2D map;
-varying vec2 vUv;
-void main() {
-  gl_FragColor = vec4(texture2D(map, vUv * 6.0).rgb, 1.0);
-}`
-MAPS_BOX_VERT :: `out vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}`
-// GLSL 3 with two samplers: textureSize and texelFetch of one, texture of
-// the other.
-MAPS_BOX_FRAG :: `uniform sampler2D tint;
-uniform sampler2D map;
-in vec2 vUv;
-out vec4 fragColor;
-void main() {
-  ivec2 size = textureSize(map, 0);
-  vec3 texel = texelFetch(map, ivec2(vUv * vec2(size)), 0).rgb;
-  fragColor = vec4(mix(texel, texture(tint, vUv).rgb, 0.4), 1.0);
-}`
+MAPS_FLOOR_DESC :: o3d.Shader_Desc {
+	textures = {"map"},
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	return vec4(tex_sample(tex(map), s.uv * 6.0).rgb, 1.0);
+}`,
+}
 
-// ShaderMaterial textures: a smooth pattern (so hardware and software
+MAPS_BOX_DESC :: o3d.Shader_Desc {
+	textures = {"tint", "map"},
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	ivec2 sz = tex_size(tex(map), 0);
+	vec3 texel = tex_fetch(tex(map), ivec2(s.uv * vec2(sz)), 0).rgb;
+	return vec4(mix(texel, tex_sample(tex(tint), s.uv).rgb, 0.4), 1.0);
+}`,
+}
+
+// Custom shader textures: a smooth pattern (so hardware and software
 // filtering stay close) with its full mip chain.
 @(private = "file")
 build_custom_maps :: proc(a: ^Parity_Assets) -> string {
@@ -256,8 +244,8 @@ build_custom_maps :: proc(a: ^Parity_Assets) -> string {
 	}
 	tex := o3d.texture_add(&a.textures, px[:], T, T)
 	tint := o3d.texture_add(&a.textures, tint_px[:], 16, 16)
-	floor_id, e1 := o3d.shader(&a.shaders, MAPS_FLOOR_VERT, MAPS_FLOOR_FRAG, false)
-	box_id, e2 := o3d.shader(&a.shaders, MAPS_BOX_VERT, MAPS_BOX_FRAG, true)
+	floor_id, e1 := o3d.shader(&a.shaders, MAPS_FLOOR_DESC)
+	box_id, e2 := o3d.shader(&a.shaders, MAPS_BOX_DESC)
 	if len(e1) > 0 || len(e2) > 0 {
 		return o3d.format_shader_errors(e1 if len(e1) > 0 else e2, context.temp_allocator)
 	}
@@ -266,99 +254,67 @@ build_custom_maps :: proc(a: ^Parity_Assets) -> string {
 	s.camera = {position = {0, 1.2, 4}, target = {0, 0.2, -4}, fov = 50, near = 0.1, far = 60}
 	m := o3d.MATERIAL_DEFAULT
 	m.shader = floor_id
-	m.shader_maps[o3d.shader_map(&a.shaders, floor_id, "map")] = tex
+	m.shader_maps[o3d.shader_texture(&a.shaders, floor_id, "map")] = tex
 	append(&s.draws, o3d.Draw{o3d.plane(&a.geos, 8, 24), o3d.compose({0, 0, -8}, {-math.PI / 2, 0, 0}), m})
 	m = o3d.MATERIAL_DEFAULT
 	m.shader = box_id
-	m.shader_maps[o3d.shader_map(&a.shaders, box_id, "map")] = tex
-	m.shader_maps[o3d.shader_map(&a.shaders, box_id, "tint")] = tint
+	m.shader_maps[o3d.shader_texture(&a.shaders, box_id, "map")] = tex
+	m.shader_maps[o3d.shader_texture(&a.shaders, box_id, "tint")] = tint
 	append(&s.draws, o3d.Draw{o3d.box(&a.geos, 0.8, 0.8, 0.8), o3d.compose({0.9, 0.6, 0.8}, {0.4, 0.6, 0}), m})
 	return ""
 }
 
-// The custom case: ShaderMaterials of each kind: three.js's GLSL 1 style with uniforms; GLSL 3
-// with a flat int varying and screen derivatives (the 2x2 quads); a
-// transparent double-sided one reading gl_FrontFacing; one reading the
-// fragment built-ins.
-WAVE_VERT :: `varying vec3 vNormal;
-varying vec2 vUv;
-uniform float uTime;
-void main() {
-  vNormal = normalize(normalMatrix * normal);
-  vUv = uv;
-  vec3 p = position + normal * 0.06 * sin(uTime + position.y * 8.0);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-}`
+WAVE_DESC :: o3d.Shader_Desc {
+	params   = "float time;\nvec3 color;\n",
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	o.position = v.position + v.normal * 0.06 * sin(p.time + v.position.y * 8.0);
+	return o;
+}`,
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	float l = 0.3 + 0.7 * max(dot(s.normal, normalize(vec3(0.4, 0.8, 1.0))), 0.0);
+	return vec4(p.color * l + vec3(s.uv * 0.2, 0.0), 1.0);
+}`,
+}
 
-WAVE_FRAG :: `varying vec3 vNormal;
-varying vec2 vUv;
-uniform vec3 uColor;
-void main() {
-  float l = 0.3 + 0.7 * max(dot(normalize(vNormal), normalize(vec3(0.4, 0.8, 1.0))), 0.0);
-  gl_FragColor = vec4(uColor * l + vec3(vUv * 0.2, 0.0), 1.0);
-}`
+FACETS_DESC :: o3d.Shader_Desc {
+	params   = "vec3 tints[3];\n",
+	varyings = "varying vec3 v_view;\nflat varying int v_face;\n",
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+	v_view = (v.view * (v.model * vec4(v.position, 1.0))).xyz;
+	v_face = int(dot(abs(v.normal), vec3(0.0, 1.0, 2.0)) + 0.5);
+	return vertex_out(v);
+}`,
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	vec3 n = normalize(cross(dFdx(v_view), dFdy(v_view)));
+	float l = 0.4 + 0.6 * abs(n.z);
+	return vec4(p.tints[v_face] * l, 1.0);
+}`,
+}
 
-FACETS_VERT :: `out vec3 vView;
-flat out int vFace;
-void main() {
-  vec4 view = modelViewMatrix * vec4(position, 1.0);
-  vView = view.xyz;
-  vFace = int(dot(abs(normal), vec3(0.0, 1.0, 2.0)) + 0.5);
-  gl_Position = projectionMatrix * view;
-}`
+GLASS_DESC :: o3d.Shader_Desc {
+	params  = "float alpha;\n",
+	surface = `vec4 surface(Surface_In s, Params p) {
+	vec3 c = s.front_facing ? vec3(0.2, 0.7, 1.0) : vec3(1.0, 0.4, 0.2);
+	return vec4(c * (0.6 + 0.4 * s.uv.y), p.alpha);
+}`,
+}
 
-FACETS_FRAG :: `in vec3 vView;
-flat in int vFace;
-uniform vec3 uTints[3];
-out vec4 colour;
-void main() {
-  vec3 n = normalize(cross(dFdx(vView), dFdy(vView)));
-  float l = 0.4 + 0.6 * abs(n.z);
-  colour = vec4(uTints[vFace] * l, 1.0);
-}`
+RIM_DESC :: o3d.Shader_Desc {
+	surface = `vec4 surface(Surface_In s, Params p) {
+	float rim = pow(1.0 - max(dot(s.normal, s.view_dir), 0.0), 2.0);
+	return vec4(vec3(0.1, 0.1, 0.2) + vec3(1.0, 0.8, 0.3) * rim, 1.0);
+}`,
+}
 
-GLASS_VERT :: `varying vec2 vUv;
-void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-}`
-
-GLASS_FRAG :: `varying vec2 vUv;
-uniform float uAlpha;
-void main() {
-  vec3 c = gl_FrontFacing ? vec3(0.2, 0.7, 1.0) : vec3(1.0, 0.4, 0.2);
-  gl_FragColor = vec4(c * (0.6 + 0.4 * vUv.y), uAlpha);
-}`
-
-RIM_VERT :: `varying vec3 vWorld;
-varying vec3 vNormalW;
-void main() {
-  vec4 w = modelMatrix * vec4(position, 1.0);
-  vWorld = w.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
-  gl_Position = projectionMatrix * viewMatrix * w;
-}`
-
-RIM_FRAG :: `varying vec3 vWorld;
-varying vec3 vNormalW;
-void main() {
-  vec3 v = isOrthographic ? vec3(viewMatrix[0][2], viewMatrix[1][2], viewMatrix[2][2]) : normalize(cameraPosition - vWorld);
-  float rim = pow(1.0 - max(dot(normalize(vNormalW), v), 0.0), 2.0);
-  gl_FragColor = vec4(vec3(0.1, 0.1, 0.2) + vec3(1.0, 0.8, 0.3) * rim, 1.0);
-}`
-
-// The standard scene and a ShaderMaterial of each kind.
+// The standard scene and a custom shader of each kind.
 @(private = "file")
 build_custom :: proc(a: ^Parity_Assets) -> string {
 	test_scene(&a.scene, &a.geos)
-	Source :: struct {
-		vertex, fragment: string,
-		glsl3:            bool,
-	}
-	sources := [4]Source{{WAVE_VERT, WAVE_FRAG, false}, {FACETS_VERT, FACETS_FRAG, true}, {RIM_VERT, RIM_FRAG, false}, {GLASS_VERT, GLASS_FRAG, false}}
+	descs := [4]o3d.Shader_Desc{WAVE_DESC, FACETS_DESC, RIM_DESC, GLASS_DESC}
 	ids: [4]o3d.Shader_Id
-	for src, i in sources {
-		id, errors := o3d.shader(&a.shaders, src.vertex, src.fragment, src.glsl3)
+	for d, i in descs {
+		id, errors := o3d.shader(&a.shaders, d)
 		if len(errors) > 0 {
 			return o3d.format_shader_errors(errors, context.temp_allocator)
 		}
@@ -366,11 +322,11 @@ build_custom :: proc(a: ^Parity_Assets) -> string {
 	}
 	m := o3d.MATERIAL_DEFAULT
 	m.shader = ids[0]
-	m.uniforms = o3d.scene_uniforms(&a.scene, {"uTime", {1.3}}, {"uColor", {0.3, 0.8, 0.4}})
+	m.params = o3d.scene_pack_params(&a.scene, &a.shaders, ids[0], {"time", {1.3}}, {"color", {0.3, 0.8, 0.4}})
 	append(&a.scene.draws, o3d.Draw{o3d.sphere(&a.geos, 0.45, 48, 24), o3d.compose({-1.6, 0.5, 1.2}), m})
 	m = o3d.MATERIAL_DEFAULT
 	m.shader = ids[1]
-	m.uniforms = o3d.scene_uniforms(&a.scene, {"uTints", {0.9, 0.3, 0.3, 0.3, 0.9, 0.3, 0.3, 0.3, 0.9}})
+	m.params = o3d.scene_pack_params(&a.scene, &a.shaders, ids[1], {"tints", {0.9, 0.3, 0.3, 0.3, 0.9, 0.3, 0.3, 0.3, 0.9}})
 	append(&a.scene.draws, o3d.Draw{o3d.box(&a.geos, 0.6, 0.6, 0.6), o3d.compose({1.5, 1.4, 0.4}, {0.5, 0.7, 0}), m})
 	m = o3d.MATERIAL_DEFAULT
 	m.shader = ids[2]
@@ -378,33 +334,33 @@ build_custom :: proc(a: ^Parity_Assets) -> string {
 	m = o3d.MATERIAL_DEFAULT
 	m.shader = ids[3]
 	m.flags, m.side = {.Transparent}, .Double
-	m.uniforms = o3d.scene_uniforms(&a.scene, {"uAlpha", {0.55}})
+	m.params = o3d.scene_pack_params(&a.scene, &a.shaders, ids[3], {"alpha", {0.55}})
 	append(&a.scene.draws, o3d.Draw{o3d.plane(&a.geos, 1.2, 1.0), o3d.compose({-0.3, 0.9, 1.9}, {0, 2.6, 0}), m})
 	return ""
 }
 
-VERTEX_ID_VERT :: `varying vec3 vColor;
-void main() {
-  float id = float(gl_VertexID);
-  vColor = vec3(fract(id * 0.618), fract(id * 0.137), fract(id * 0.371));
-  vec3 p = position + normal * 0.08 * fract(id * 0.293);
-  gl_Position = projectionMatrix * viewMatrix * modelMatrix * vec4(p, 1.0);
-}`
+VERTEX_ID_DESC :: o3d.Shader_Desc {
+	varyings = "varying vec3 v_col;\n",
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	float id = float(v.vertex_id);
+	v_col = vec3(fract(id * 0.618), fract(id * 0.137), fract(id * 0.371));
+	o.position = v.position + v.normal * 0.08 * fract(id * 0.293);
+	return o;
+}`,
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	return vec4(v_col, 1.0);
+}`,
+}
 
-VERTEX_ID_FRAG :: `varying vec3 vColor;
-void main() {
-  gl_FragColor = vec4(vColor, 1.0);
-}`
-
-// A ShaderMaterial reading gl_VertexID, counted from the geometry's first
-// vertex by both renderers (and by Direct3D 12, whose SV_VertexID leaves out
-// a draw's base vertex): spheres coloured and dented by it, after other
+// A custom shader reading vertex_id, counted from the geometry's first
+// vertex by both renderers: spheres coloured and dented by it, after other
 // geometry in the shared vertex buffer, under motion blur so the depth
 // pass's draw counts the same.
 @(private = "file")
 build_vertex_id :: proc(a: ^Parity_Assets) -> string {
 	test_scene(&a.scene, &a.geos)
-	id, errors := o3d.shader(&a.shaders, VERTEX_ID_VERT, VERTEX_ID_FRAG)
+	id, errors := o3d.shader(&a.shaders, VERTEX_ID_DESC)
 	if len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -421,8 +377,8 @@ build_vertex_id :: proc(a: ^Parity_Assets) -> string {
 }
 
 // The custom case with the key light casting a shadow, every draw casting
-// and receiving (ShaderMaterials cast with their plain geometry and do not
-// receive), plus an alpha-masked cutout casting a cut-out shadow.
+// and receiving (custom materials cast with their `position` hook or plain
+// geometry), plus an alpha-masked cutout casting a cut-out shadow.
 @(private = "file")
 build_shadow :: proc(a: ^Parity_Assets) -> string {
 	if e := build_custom(a); e != "" {
@@ -831,16 +787,15 @@ build_labels :: proc(a: ^Parity_Assets) -> string {
 
 // A halo's colour at an alpha rising to its rim (added: colour times alpha).
 @(private = "file")
-HALO_FRAG :: `varying vec3 vWorld;
-varying vec3 vNormalW;
-void main() {
-  vec3 v = normalize(cameraPosition - vWorld);
-  float rim = pow(1.0 - abs(dot(normalize(vNormalW), v)), 1.5);
-  gl_FragColor = vec4(1.0, 0.7, 0.3, rim);
-}`
+HALO_DESC :: o3d.Shader_Desc {
+	surface = `vec4 surface(Surface_In s, Params p) {
+	float rim = pow(1.0 - abs(dot(s.normal, s.view_dir)), 1.5);
+	return vec4(1.0, 0.7, 0.3, rim);
+}`,
+}
 
 // Additive materials (three.js's AdditiveBlending) on meshes, a
-// ShaderMaterial and lines over a lit planet and a dark sky: a back-face
+// custom shader and lines over a lit planet and a dark sky: a back-face
 // atmosphere shell, an opaque-coloured lit ring added, a halo shader and a
 // line loop crossing them, overlapping where their sums clamp.
 @(private = "file")
@@ -868,7 +823,7 @@ build_additive :: proc(a: ^Parity_Assets) -> string {
 	ring := o3d.MATERIAL_DEFAULT
 	ring.color, ring.roughness, ring.flags = {0.8, 0.5, 0.3}, 0.5, {.Additive}
 	append(&s.draws, o3d.Draw{o3d.torus(&a.geos, 1.4, 0.06, 12, 64), o3d.compose({0, 0, 0}, {1.2, 0.3, 0}), ring})
-	halo, errors := o3d.shader(&a.shaders, RIM_VERT, HALO_FRAG)
+	halo, errors := o3d.shader(&a.shaders, HALO_DESC)
 	if len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -1132,22 +1087,20 @@ void main() {
   gl_Position = projectionMatrix * viewMatrix * w;
 }`
 
-// A ShaderMaterial lit by a uniform sun and shadowed by o3d's shadowAt,
+// A custom shader lit by a uniform sun and shadowed by o3d's shadow_at,
 // its own texture beside the shadow map.
 @(private = "file")
-LIT_FRAG :: `uniform sampler2D grime;
-uniform vec3 sunDir;
-varying vec3 vWorld;
-varying vec3 vNormal;
-varying vec2 vUv;
-void main() {
-  vec3 n = normalize(vNormal);
-  float lit = max(dot(n, normalize(sunDir)), 0.0) * shadowAt(vWorld, n);
-  vec3 base = texture2D(grime, vUv * 3.0).rgb;
-  gl_FragColor = vec4(base * (0.25 + 0.75 * lit), 1.0);
-}`
+LIT_SHADOW_DESC :: o3d.Shader_Desc {
+	params   = "vec3 sun_dir;\n",
+	textures = {"grime"},
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	float lit = max(dot(s.normal, normalize(p.sun_dir)), 0.0) * shadow_at(s.world_pos, s.normal);
+	vec3 base = tex_sample(tex(grime), s.uv * 3.0).rgb;
+	return vec4(base * (0.25 + 0.75 * lit), 1.0);
+}`,
+}
 
-// ShaderMaterials receiving shadows (shadowAt): a floor and a sphere under
+// Custom shaders receiving shadows (shadow_at): a floor and a sphere under
 // a standard box and torus, the sun from a directional light, the floor's
 // texture read by name beside the shadow map.
 @(private = "file")
@@ -1159,7 +1112,7 @@ build_custom_shadow :: proc(a: ^Parity_Assets) -> string {
 		px[i * 4], px[i * 4 + 1], px[i * 4 + 2], px[i * 4 + 3] = v, v, u8(int(v) * 9 / 10), 255
 	}
 	grime := o3d.texture_add(&a.textures, px[:], T, T)
-	id, errors := o3d.shader(&a.shaders, LIT_VERT, LIT_FRAG)
+	id, errors := o3d.shader(&a.shaders, LIT_SHADOW_DESC)
 	if len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -1171,10 +1124,10 @@ build_custom_shadow :: proc(a: ^Parity_Assets) -> string {
 	append(&s.lights, o3d.Light{kind = .Ambient, color = {1, 1, 1}, intensity = 0.4})
 	m := o3d.MATERIAL_DEFAULT
 	m.shader, m.flags = id, {.Receive_Shadow}
-	m.uniforms = o3d.scene_uniforms(s, {"sunDir", {sun.x, sun.y, sun.z}})
-	ch := o3d.shader_map(&a.shaders, id, "grime")
+	m.params = o3d.scene_pack_params(s, &a.shaders, id, {"sun_dir", {sun.x, sun.y, sun.z}})
+	ch := o3d.shader_texture(&a.shaders, id, "grime")
 	if ch < 0 {
-		return "no grime sampler"
+		return "no grime texture"
 	}
 	m.shader_maps[ch] = grime
 	append(&s.draws, o3d.Draw{o3d.plane(&a.geos, 5, 5), o3d.compose({0, 0, 0}, {-math.PI / 2, 0, 0}), m})
@@ -1186,27 +1139,22 @@ build_custom_shadow :: proc(a: ^Parity_Assets) -> string {
 	return ""
 }
 
-// A ShaderMaterial finishing its colour as the standard material does:
-// the scene's tone mapping, fog and output encoding.
+// A custom shader finishing its linear colour with fogged under scene tone mapping.
 @(private = "file")
-FINISH_FRAG :: `uniform vec3 sunDir;
-uniform vec3 ground;
-varying vec3 vWorld;
-varying vec3 vNormal;
-varying vec2 vUv;
-void main() {
-  vec3 n = normalize(vNormal);
-  float stripe = step(0.5, fract(vUv.x * 8.0));
-  vec3 c = ground * (0.6 + 0.4 * stripe) * (0.3 + 4.0 * max(dot(n, normalize(sunDir)), 0.0));
-  gl_FragColor = linearToOutputTexel(vec4(fogged(toneMapping(c), vWorld), 1.0));
-}`
+FINISH_DESC :: o3d.Shader_Desc {
+	params  = "vec3 sun_dir;\nvec3 ground;\n",
+	surface = `vec4 surface(Surface_In s, Params p) {
+	float stripe = step(0.5, fract(s.uv.x * 8.0));
+	vec3 c = p.ground * (0.6 + 0.4 * stripe) * (0.3 + 4.0 * max(dot(s.normal, normalize(p.sun_dir)), 0.0));
+	return vec4(fogged(c, s.world_pos), 1.0);
+}`,
+}
 
-// ShaderMaterials finished with toneMapping, fogged and linearToOutputTexel
-// (a striped ground and a bright sphere, past 1) beside standard spheres,
-// under AgX with an exposure and FogExp2.
+// Custom shaders finished with fogged (a striped ground and a bright sphere,
+// past 1) beside standard spheres, under AgX with an exposure and FogExp2.
 @(private = "file")
 build_custom_finish :: proc(a: ^Parity_Assets) -> string {
-	id, errors := o3d.shader(&a.shaders, LIT_VERT, FINISH_FRAG)
+	id, errors := o3d.shader(&a.shaders, FINISH_DESC)
 	if len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -1220,10 +1168,10 @@ build_custom_finish :: proc(a: ^Parity_Assets) -> string {
 	append(&s.lights, o3d.Light{kind = .Ambient, color = {1, 1, 1}, intensity = 0.3})
 	m := o3d.MATERIAL_DEFAULT
 	m.shader = id
-	m.uniforms = o3d.scene_uniforms(s, {"sunDir", {sun.x, sun.y, sun.z}}, {"ground", {0.35, 0.3, 0.22}})
+	m.params = o3d.scene_pack_params(s, &a.shaders, id, {"sun_dir", {sun.x, sun.y, sun.z}}, {"ground", {0.35, 0.3, 0.22}})
 	append(&s.draws, o3d.Draw{o3d.plane(&a.geos, 40, 40), o3d.compose({0, 0, -10}, {-math.PI / 2, 0, 0}), m})
 	hot := m
-	hot.uniforms = o3d.scene_uniforms(s, {"sunDir", {sun.x, sun.y, sun.z}}, {"ground", {0.9, 0.5, 0.2}})
+	hot.params = o3d.scene_pack_params(s, &a.shaders, id, {"sun_dir", {sun.x, sun.y, sun.z}}, {"ground", {0.9, 0.5, 0.2}})
 	append(&s.draws, o3d.Draw{o3d.sphere(&a.geos, 0.7, 32, 16), o3d.compose({-1.2, 0.7, 0}), hot})
 	for z, k in ([]f32{0, -6, -14}) {
 		std := o3d.MATERIAL_DEFAULT
@@ -1557,8 +1505,8 @@ build_manim :: proc(a: ^Parity_Assets) -> string {
 	return ""
 }
 
-// A capsule, a per-frame tube, and a ShaderMaterial's instances styled by
-// instanceColor and instanceId.
+// A capsule, a per-frame tube, and a custom material's instances styled by
+// instance_color and instance_id.
 @(private = "file")
 build_shapes :: proc(a: ^Parity_Assets) -> string {
 	o3d.scene_clear(&a.scene)
@@ -1579,9 +1527,12 @@ build_shapes :: proc(a: ^Parity_Assets) -> string {
 	tube_mat.color, tube_mat.roughness = {1, 0.75, 0.2}, 0.5
 	append(&a.scene.draws, o3d.Draw{o3d.scene_tube(&a.scene, pts[:], 0.08, 10), o3d.compose(), tube_mat})
 
-	id, errors := o3d.shader(&a.shaders,
-		"varying vec3 vNormal; void main() { vNormal = normalMatrix * normal; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-		"varying vec3 vNormal; void main() { float l = 0.4 + 0.6 * max(dot(normalize(vNormal), vec3(0.0, 0.0, 1.0)), 0.0); gl_FragColor = vec4(instanceColor * l * (0.5 + 0.25 * instanceId), 1.0); }")
+	id, errors := o3d.shader(&a.shaders, {
+		surface = `vec4 surface(Surface_In s, Params p) {
+	float l = 0.4 + 0.6 * max(dot(s.normal, vec3(0.0, 0.0, 1.0)), 0.0);
+	return vec4(s.instance_color * l * (0.5 + 0.25 * float(s.instance_id)), 1.0);
+}`,
+	})
 	if id == 0 || len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -2017,16 +1968,16 @@ build_transmission_mips :: proc(a: ^Parity_Assets) -> string {
 // sphere, a transparent box and an additive torus (blended in linear
 // light), a glass sphere (nothing behind it in the mirror), a two-sided
 // ring card leaning over, a sphere half under the floor (clipped), a lathed
-// vase and ShaderMaterials (their uniforms through the mirror); the floor's
+// vase and custom materials (their params through the mirror); the floor's
 // roughness map varies the blur over odd-sized levels and its clear coat
 // reads the mirror sharper.
 build_reflector :: proc(a: ^Parity_Assets) -> string {
-	rim, errors := o3d.shader(&a.shaders, RIM_VERT, RIM_FRAG)
+	rim, errors := o3d.shader(&a.shaders, RIM_DESC)
 	if len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
 	facets: o3d.Shader_Id
-	facets, errors = o3d.shader(&a.shaders, FACETS_VERT, FACETS_FRAG, true)
+	facets, errors = o3d.shader(&a.shaders, FACETS_DESC)
 	if len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -2086,7 +2037,7 @@ build_reflector :: proc(a: ^Parity_Assets) -> string {
 	shaded.shader = rim
 	append(&s.draws, o3d.Draw{o3d.torus(&a.geos, 0.25, 0.08, 16, 40), o3d.compose({-1.9, 0.5, 0.6}, {0.3, 0.9, 0}), shaded})
 	shaded.shader = facets
-	shaded.uniforms = o3d.scene_uniforms(s, {"uTints", {0.9, 0.3, 0.3, 0.3, 0.9, 0.3, 0.3, 0.3, 0.9}})
+	shaded.params = o3d.scene_pack_params(s, &a.shaders, facets, {"tints", {0.9, 0.3, 0.3, 0.3, 0.9, 0.3, 0.3, 0.3, 0.9}})
 	append(&s.draws, o3d.Draw{o3d.box(&a.geos, 0.35, 0.35, 0.35), o3d.compose({2.0, 0.6, 0.2}, {0.5, 0.7, 0}), shaded})
 	return ""
 }
@@ -2123,7 +2074,7 @@ build_lens_view :: proc(a: ^Parity_Assets) -> string {
 
 // The reflector's scene blurred along its motion: the camera panning and
 // lowering, the metal sphere rising toward it, the red box turning (the
-// mirror, the additive and transparent draws, the ShaderMaterials and the
+// mirror, the additive and transparent draws, the custom materials and the
 // far plane where nothing is drawn among what streaks), at an odd size.
 build_motion :: proc(a: ^Parity_Assets) -> string {
 	if e := build_reflector(a); e != "" {
@@ -2204,18 +2155,18 @@ build_motion_skinned :: proc(a: ^Parity_Assets) -> string {
 	return ""
 }
 
-// ShaderMaterials blurred along their motion: the waving sphere's wave
-// given at the shutter's opening (its uTime then: its own vertex stage run
-// then, by oksl's tap) as the camera pans.
+// Custom shaders blurred along their motion: the waving sphere's wave
+// given at the shutter's opening (its time then: its position hook runs
+// twice) as the camera pans.
 build_motion_custom :: proc(a: ^Parity_Assets) -> string {
 	if e := build_custom(a); e != "" {
 		return e
 	}
 	s := &a.scene
-	wave, _, _ := o3d.shader_find(&a.shaders, WAVE_VERT, WAVE_FRAG)
+	wave, _, _ := o3d.shader_find(&a.shaders, WAVE_DESC)
 	for m, di in s.draws.material[:len(s.draws)] {
 		if m.shader == wave {
-			o3d.scene_set_draw_opened_uniforms(s, di, o3d.scene_uniforms(s, {"uTime", {0.7}}))
+			o3d.scene_set_draw_opened_params(s, di, o3d.scene_pack_opened_params(s, &a.shaders, wave, m.params, {"time", {0.7}}))
 		}
 	}
 	c := &s.camera
@@ -2229,8 +2180,8 @@ build_motion_custom :: proc(a: ^Parity_Assets) -> string {
 // overlapping in depth (far to near within their draw); glass boxes
 // scaled unevenly (the refracted ray by each instance's scale); triplanar
 // tori projected in each instance's frame; outlined toon spheres; and a
-// ShaderMaterial reading its instance's modelMatrix, normalMatrix,
-// instanceColor and instanceId.
+// custom material reading its instance's model, normal_matrix,
+// instance_color and instance_id.
 @(private = "file")
 build_instances :: proc(a: ^Parity_Assets) -> string {
 	T :: 32
@@ -2324,8 +2275,8 @@ build_instances :: proc(a: ^Parity_Assets) -> string {
 	}
 	o3d.scene_set_draw_instances(s, di, o3d.scene_instances(s, toons[:]))
 
-	// A ShaderMaterial by its instances.
-	id, errors := o3d.shader(&a.shaders, INSTANCE_VERT, INSTANCE_FRAG)
+	// A custom shader by its instances.
+	id, errors := o3d.shader(&a.shaders, INSTANCE_DESC)
 	if id == 0 || len(errors) > 0 {
 		return o3d.format_shader_errors(errors, context.temp_allocator)
 	}
@@ -2345,7 +2296,7 @@ build_instances :: proc(a: ^Parity_Assets) -> string {
 }
 
 // build_instances under motion blur: the camera, the boxes and the
-// ShaderMaterial's instances each where they were at the shutter's
+// custom material's instances each where they were at the shutter's
 // opening, the blended spheres' draw moved whole.
 @(private = "file")
 build_instances_motion :: proc(a: ^Parity_Assets) -> string {
@@ -2375,25 +2326,65 @@ build_instances_motion :: proc(a: ^Parity_Assets) -> string {
 }
 
 @(private = "file")
-INSTANCE_VERT :: `varying vec3 vNormal;
-varying vec3 vWorld;
-void main() {
-  vNormal = normalize(normalMatrix * normal);
-  vec4 w = modelMatrix * vec4(position, 1.0);
-  vWorld = w.xyz;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+INSTANCE_DESC :: o3d.Shader_Desc {
+	surface = `vec4 surface(Surface_In s, Params p) {
+	float l = 0.35 + 0.65 * max(dot(s.normal, vec3(0.0, 0.0, 1.0)), 0.0);
+	float band = 0.5 + 0.5 * sin(s.world_pos.y * 30.0);
+	return vec4(s.instance_color * l * (0.6 + 0.12 * float(s.instance_id)) * (0.8 + 0.2 * band), 1.0);
+}`,
 }
-`
+
+// Custom shader using clip-space override (`use_clip = true`) and fragment
+// `discard` without `.Cut`, over a background and a standard sphere behind it.
+@(private = "file")
+DISCARD_DESC :: o3d.Shader_Desc {
+	params   = "vec2 shift;\nvec3 tint;\n",
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	vec4 clip = v.view_proj * (v.model * vec4(v.position, 1.0));
+	clip.xy += p.shift * clip.w;
+	o.clip_position = clip;
+	o.use_clip = true;
+	return o;
+}`,
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	float gx = sin(s.uv.x * 24.0);
+	float gy = sin(s.uv.y * 24.0);
+	if (gx * gy > 0.2) {
+		discard;
+	}
+	float l = 0.45 + 0.55 * max(dot(s.normal, s.view_dir), 0.0);
+	return vec4(p.tint * l, 1.0);
+}`,
+}
 
 @(private = "file")
-INSTANCE_FRAG :: `varying vec3 vNormal;
-varying vec3 vWorld;
-void main() {
-  float l = 0.35 + 0.65 * max(dot(normalize(vNormal), vec3(0.0, 0.0, 1.0)), 0.0);
-  float band = 0.5 + 0.5 * sin(vWorld.y * 30.0);
-  gl_FragColor = vec4(instanceColor * l * (0.6 + 0.12 * instanceId) * (0.8 + 0.2 * band), 1.0);
+build_custom_discard :: proc(a: ^Parity_Assets) -> string {
+	s := &a.scene
+	o3d.scene_clear(s)
+	s.camera = {position = {0, 0.4, 3.6}, target = {0, 0.1, 0}, fov = 45, near = 0.1, far = 20}
+	s.background_color = {0.12, 0.16, 0.24, 1}
+	append(&s.lights, o3d.Light{kind = .Directional, color = {1, 0.95, 0.9}, intensity = 2.6, position = {2, 3, 2}})
+	append(&s.lights, o3d.Light{kind = .Ambient, color = {1, 1, 1}, intensity = 0.35})
+	back := o3d.MATERIAL_DEFAULT
+	back.color, back.roughness = {0.85, 0.35, 0.25}, 0.5
+	append(&s.draws, o3d.Draw{o3d.sphere(&a.geos, 0.65, 32, 16), o3d.compose({0.1, 0.0, -0.8}), back})
+
+	id, errors := o3d.shader(&a.shaders, DISCARD_DESC)
+	if len(errors) > 0 {
+		return o3d.format_shader_errors(errors, context.temp_allocator)
+	}
+	Discard_Params :: struct {
+		shift: [2]f32,
+		tint:  [3]f32,
+	}
+	m := o3d.MATERIAL_DEFAULT
+	m.shader = id
+	m.side = .Double
+	m.params = o3d.scene_params(s, Discard_Params{shift = {-0.08, 0.05}, tint = {0.25, 0.85, 0.6}})
+	append(&s.draws, o3d.Draw{o3d.plane(&a.geos, 1.6, 1.4), o3d.compose({0, 0.1, 0.5}, {0, 0.2, 0}), m})
+	return ""
 }
-`
 
 // PSNR (dB) between two RGBA8 frames of equal length.
 psnr :: proc(a, b: []u8) -> f64 {
@@ -2413,11 +2404,6 @@ find_case :: proc(name: string) -> (c: Parity_Case, ok: bool) {
 		}
 	}
 	return {}, false
-}
-
-// Whether building this case created any custom ShaderMaterial shaders.
-has_custom_shader :: proc "contextless" (a: ^Parity_Assets) -> bool {
-	return len(a.shaders.list) > 0
 }
 
 EXTERNAL_TEX_W :: 16

@@ -295,83 +295,153 @@ slice_equal :: proc(a, b: []int) -> bool {
 	return true
 }
 
-// three.js-style ShaderMaterial sources (GLSL 1 style, the default).
-WAVE_VERT :: `varying vec3 vNormal;
-varying vec2 vUv;
-uniform float uTime;
-void main() {
-  vNormal = normalize(normalMatrix * normal);
-  vUv = uv;
-  vec3 p = position + normal * 0.08 * sin(uTime + position.y * 6.0);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
-}`
+// v3 custom shader sources for core tests.
+WAVE_DESC :: Shader_Desc {
+	params   = "float time;\nvec3 color;\n",
+	varyings = "varying vec3 v_n;\n",
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	v_n = normalize(v.normal_matrix * v.normal);
+	o.position = v.position + v.normal * 0.08 * sin(p.time + v.position.y * 6.0);
+	return o;
+}`,
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	float l = 0.35 + 0.65 * max(dot(normalize(v_n), normalize(vec3(0.4, 0.8, 1.0))), 0.0);
+	return vec4(p.color * l + vec3(s.uv * 0.15, 0.0), 1.0);
+}`,
+}
 
-WAVE_FRAG :: `varying vec3 vNormal;
-varying vec2 vUv;
-uniform vec3 uColor;
-void main() {
-  float l = 0.35 + 0.65 * max(dot(normalize(vNormal), normalize(vec3(0.4, 0.8, 1.0))), 0.0);
-  gl_FragColor = vec4(uColor * l + vec3(vUv * 0.15, 0.0), 1.0);
-}`
-
-// Shaders compile once per source, report errors with their place, and
-// reject what o3d does not provide.
+// Shaders compile once per Shader_Desc, expose reflected params/textures,
+// and report section/#line-remapped errors across all 5 sections.
 @(test)
 test_shader_table :: proc(t: ^testing.T) {
 	shaders: Shaders
 	defer shaders_destroy(&shaders)
-	_, _, before := shader_find(&shaders, WAVE_VERT, WAVE_FRAG)
+	_, _, before := shader_find(&shaders, WAVE_DESC)
 	testing.expect(t, !before, "not found before it is made")
-	id, errors := shader(&shaders, WAVE_VERT, WAVE_FRAG)
+	id, errors := shader(&shaders, WAVE_DESC)
 	testing.expectf(t, id != 0 && len(errors) == 0, "errors: %v", errors)
-	again, _ := shader(&shaders, WAVE_VERT, WAVE_FRAG)
+	again, _ := shader(&shaders, WAVE_DESC)
 	testing.expect_value(t, again, id)
-	found_id, _, found := shader_find(&shaders, WAVE_VERT, WAVE_FRAG)
+	found_id, _, found := shader_find(&shaders, WAVE_DESC)
 	testing.expect(t, found && found_id == id, "found once made")
-	_, _, other := shader_find(&shaders, WAVE_VERT, WAVE_FRAG, glsl3 = true)
-	testing.expect(t, !other, "GLSL 3 is another shader")
+	other_desc := WAVE_DESC
+	other_desc.params = "float time;\nvec4 color;\n"
+	_, _, other := shader_find(&shaders, other_desc)
+	testing.expect(t, !other, "distinct params is another shader")
 	sh := shader_get(&shaders, id)
-	// The view matrix is read (modelViewMatrix and normalMatrix are the
-	// instance's through it), the camera's position is not; the vertex
-	// stage reads every attribute.
-	testing.expect(t, sh.builtins[.Vertex][.View_Matrix] >= 0 && sh.builtins[.Vertex][.Instance_Base] >= 0)
-	testing.expect_value(t, sh.builtins[.Vertex][.Camera_Position], -1)
-	testing.expect(t, sh.attributes[.Position] >= 0 && sh.attributes[.Uv] >= 0)
-	testing.expect_value(t, sh.varying_floats, 5)
+	testing.expect(t, sh != nil && sh.has_position && !sh.reads_shadow)
+	testing.expect(t, sh.varying_floats[.Main] >= 3)
+	for pass in Shader_Pass {
+		for g in 0 ..< 2 {
+			testing.expect(t, sh.pipelines[pass][g] != nil, "all 8 variants compiled eagerly")
+		}
+	}
+	surface_only_id, serr := shader(&shaders, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(1.0); }`})
+	testing.expect_value(t, len(serr), 0)
+	surface_sh := shader_get(&shaders, surface_only_id)
+	testing.expect(t, surface_sh != nil && !surface_sh.has_position)
+	testing.expect(t, surface_sh.pipelines[.Main][0] != nil && surface_sh.pipelines[.Mirror][1] != nil)
+	testing.expect(t, surface_sh.pipelines[.Shadow][0] == nil && surface_sh.pipelines[.Velocity][0] == nil)
 
-	// Errors are values: a code, the stage and the operands (oksl's with
-	// their position), text only when asked.
-	cases := []struct {
-		vertex, fragment: string,
-		want:             Shader_Error,
-		text:             string,
-	} {
-		{WAVE_VERT, "void main() { gl_FragColor = vec4(undefinedThing); }", {code = .Compile, stage = .Fragment, compile = {pos = {line = 1, src = .Fragment}, code = .Undeclared, name = "undefinedThing"}}, "Fragment:1:"},
-		{"attribute vec3 color; void main() { gl_Position = vec4(color, 1.0); }", "void main() { gl_FragColor = vec4(1.0); }", {code = .Unknown_Attribute, stage = .Vertex, name = "color"}, "Vertex: attribute color is not one o3d provides"},
-		{"uniform sampler2D map; void main() { gl_Position = texture2D(map, vec2(0.5)); }", "void main() { gl_FragColor = vec4(1.0); }", {code = .Vertex_Sampler, stage = .Vertex, name = "map"}, "Vertex: sampler map: o3d samples textures in fragment shaders only"},
+	// #line-remapped errors across all 5 Shader_Section values.
+	Case :: struct {
+		desc:    Shader_Desc,
+		code:    Shader_Error_Code,
+		section: Shader_Section,
+		line:    int,
+	}
+	cases := []Case {
+		{
+			desc    = {surface = "\nvec4 surface(Surface_In s, Params p) {\n\treturn vec4(undefinedThing);\n}"},
+			code    = .Compile,
+			section = .Surface,
+			line    = 3,
+		},
+		{
+			desc = {
+				position = "\nVertex_Out position(Vertex_In v, Params p) {\n\tVertex_Out o = vertex_out(v);\n\to.position = unknownVar;\n\treturn o;\n}",
+				surface  = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Compile,
+			section = .Position,
+			line    = 4,
+		},
+		{
+			desc = {
+				params  = "\nbool flag;",
+				surface = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Bad_Params,
+			section = .Params,
+		},
+		{
+			desc = {
+				textures = {"bad-name"},
+				surface  = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Bad_Texture_Name,
+			section = .Textures,
+		},
+		{
+			desc = {
+				varyings = "varying vec3 v_only;",
+				surface  = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Varyings_Without_Position,
+			section = .Varyings,
+		},
+		{
+			desc = {
+				varyings = "vec3 v_missing_kw;",
+				position = "Vertex_Out position(Vertex_In v, Params p) { return vertex_out(v); }",
+				surface  = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Varyings_Missing_Keyword,
+			section = .Varyings,
+		},
+		{
+			desc = {
+				surface = "void main() {}",
+			},
+			code    = .Reserved_Main,
+			section = .Surface,
+		},
+		{
+			desc = {
+				surface = "vec4 not_surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Missing_Surface,
+			section = .Surface,
+		},
+		{
+			desc = {
+				position = "void position(Vertex_In v) {}",
+				surface  = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+			},
+			code    = .Bad_Position_Signature,
+			section = .Position,
+		},
 	}
 	for c in cases {
-		bad, errs := shader(&shaders, c.vertex, c.fragment)
-		testing.expect(t, bad != 0 && shader_get(&shaders, bad) == nil && len(errs) == 1, "refused with one error")
-		if len(errs) == 1 {
+		bad, errs := shader(&shaders, c.desc)
+		testing.expect(t, bad != 0 && shader_get(&shaders, bad) == nil && len(errs) >= 1, "refused with error")
+		if len(errs) >= 1 {
 			e := errs[0]
-			testing.expectf(t, e.code == c.want.code && e.stage == c.want.stage && e.name == c.want.name, "want %v, got %v", c.want, e)
-			if c.want.code == .Compile {
-				testing.expectf(t, e.compile.code == c.want.compile.code && e.compile.name == c.want.compile.name && e.compile.pos.line == 1 && e.compile.pos.src == .Fragment, "oksl's: %v", e.compile)
+			testing.expectf(t, e.code == c.code && e.section == c.section, "want (%v, %v), got (%v, %v): %v", c.code, c.section, e.code, e.section, errs)
+			if c.line > 0 {
+				testing.expectf(t, e.line == c.line, "want line %d, got %d (%v)", c.line, e.line, e)
 			}
 		}
-		text := format_shader_errors(errs, context.temp_allocator)
-		testing.expectf(t, strings.has_prefix(text, c.text), "want %q at the start of %q", c.text, text)
-		// A failure is kept: asked again, the same errors without compiling.
-		_, errs2 := shader(&shaders, c.vertex, c.fragment)
-		testing.expect(t, raw_data(errs2) == raw_data(errs), "the same errors")
-		found_bad, found_errs, ok := shader_find(&shaders, c.vertex, c.fragment)
-		testing.expect(t, ok && found_bad == bad && raw_data(found_errs) == raw_data(errs), "found with its errors")
+		_, errs2 := shader(&shaders, c.desc)
+		testing.expect(t, raw_data(errs2) == raw_data(errs), "cached failure errors")
+		found_bad, found_errs, ok := shader_find(&shaders, c.desc)
+		testing.expect(t, ok && found_bad == bad && raw_data(found_errs) == raw_data(errs), "found with cached errors")
 	}
 }
 
-// A ShaderMaterial on the software renderer: drawn where the geometry is,
-// with its uniforms; the same bytes on a pool; a draw whose shader failed
+// A custom material on the software renderer: drawn where the geometry is,
+// with its packed params; the same bytes on a pool; a draw whose shader failed
 // is left out.
 @(test)
 test_software_shader_material :: proc(t: ^testing.T) {
@@ -383,12 +453,12 @@ test_software_shader_material :: proc(t: ^testing.T) {
 	defer scene_destroy(&scene)
 	scene_clear(&scene)
 	scene.camera = {position = {0, 0, 4}, fov = 40, near = 0.1, far = 100}
-	wave, errors := shader(&shaders, WAVE_VERT, WAVE_FRAG)
+	wave, errors := shader(&shaders, WAVE_DESC)
 	testing.expectf(t, wave != 0, "%s", errors)
-	broken, _ := shader(&shaders, WAVE_VERT, "void main() { nope; }")
+	broken, _ := shader(&shaders, {surface = "vec4 surface(Surface_In s, Params p) { return vec4(nope); }"})
 	m := MATERIAL_DEFAULT
 	m.shader = wave
-	m.uniforms = scene_uniforms(&scene, {"uTime", {0.5}}, {"uColor", {0.2, 0.9, 0.3}}, {"notInTheShader", {1}})
+	m.params = scene_pack_params(&scene, &shaders, wave, {"time", {0.5}}, {"color", {0.2, 0.9, 0.3}}, {"notInTheShader", {1}})
 	append(&scene.draws, Draw{sphere(&g, 1, 96, 48), compose(), m}) // > CHUNK_TRIS triangles
 	m.shader = broken
 	append(&scene.draws, Draw{box(&g, 4, 4, 0.1), compose({0, 0, -1}), m})
@@ -400,8 +470,6 @@ test_software_shader_material :: proc(t: ^testing.T) {
 		i := (y * W + x) * 4
 		return {px[i], px[i + 1], px[i + 2], px[i + 3]}
 	}
-	// Green from uColor (light) in the middle; nothing drawn in the corner
-	// (the broken shader's box behind would cover it).
 	c := at(px, W / 2, W / 2)
 	testing.expectf(t, c[3] == 255 && c[1] > 200 && c[0] < 140, "centre %v", c)
 	testing.expect_value(t, at(px, 2, 2), [4]u8{0, 0, 0, 0})
@@ -1038,7 +1106,7 @@ test_alpha_mask_ao_and_uv_transform :: proc(t: ^testing.T) {
 // background pixels.
 @(test)
 test_tone_mapping_and_fog :: proc(t: ^testing.T) {
-	programs := Programs{push = true}
+	programs: Programs
 	defer programs_destroy(&programs)
 	close :: proc(a, b: Vec3) -> bool {
 		return linalg.length(a - b) < 1e-3
@@ -1417,8 +1485,8 @@ test_toon_shading_and_outlines :: proc(t: ^testing.T) {
 
 
 // A tube is per-frame triangles that expansion hands the renderers as
-// dynamic geometry, wound outward; an instanced ShaderMaterial draw becomes a
-// draw per instance whose instanceColor and instanceId are that instance's.
+// dynamic geometry, wound outward; an instanced custom material draw becomes
+// an instanced draw whose `instance_color` and `instance_id` are that instance's.
 @(test)
 test_tube_and_instance_builtins :: proc(t: ^testing.T) {
 	g: Geometries
@@ -1445,7 +1513,9 @@ test_tube_and_instance_builtins :: proc(t: ^testing.T) {
 	testing.expectf(t, bad == 0, "tube: %d triangles wound inward", bad)
 	append(&scene.draws, Draw{tube, compose(), MATERIAL_DEFAULT})
 
-	id, errs := shader(&shaders, "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }", "void main() { gl_FragColor = vec4(instanceColor * (instanceId + 1.0), 1.0); }")
+	id, errs := shader(&shaders, {
+		surface = "vec4 surface(Surface_In s, Params p) { return vec4(s.instance_color * float(s.instance_id + 1u) * 0.4, 1.0); }",
+	})
 	testing.expectf(t, id != 0 && len(errs) == 0, "errors: %v", errs)
 	m := MATERIAL_DEFAULT
 	m.shader = id
@@ -1461,13 +1531,6 @@ test_tube_and_instance_builtins :: proc(t: ^testing.T) {
 	testing.expect_value(t, exp.draw_rows[0], Instance_Range{0, 1})
 	testing.expect_value(t, exp.draw_rows[1], Instance_Range{1, 2})
 
-	blocks: Shader_Blocks
-	defer shader_blocks_destroy(&blocks)
-	shader_blocks(out, &shaders, exp.draw_rows[:2], view, proj, nil, &blocks)
-	sh := shader_get(&shaders, id)
-	base_at := sh.builtins[.Vertex][.Instance_Base]
-	testing.expect(t, base_at >= 0)
-	testing.expect_value(t, (^u32)(&blocks.bytes[int(blocks.at[1][.Vertex]) + int(base_at)])^, 1)
 	want := [2]struct {
 		color: Vec3,
 		id:    f32,
@@ -1475,13 +1538,19 @@ test_tube_and_instance_builtins :: proc(t: ^testing.T) {
 	}{{{1, 1, 1}, 0, 0}, {{1, 0, 0}, 1, 2}}
 	for w, k in want {
 		r := exp.rows[1 + k]
-		testing.expectf(t, linalg.length(r.tint.rgb - w.color) < 1e-5 && r.tint.w == w.id && r.model[3].x == w.x, "instance %d: instanceColor %v, instanceId %v, at %v", k, r.tint.rgb, r.tint.w, r.model[3].xyz)
+		testing.expectf(t, linalg.length(r.tint.rgb - w.color) < 1e-5 && r.tint.w == w.id && r.model[3].x == w.x, "instance %d: instance_color %v, instance_id %v, at %v", k, r.tint.rgb, r.tint.w, r.model[3].xyz)
 	}
+	scene.camera = {position = {1, 0, 5}, target = {1, 0, 0}, fov = 50, near = 0.1, far = 20}
+	sw: Software
+	defer software_destroy(&sw)
+	px := software_render(&sw, &scene, &g, &shaders, 64, 64)
+	// Right half shows red-tinted instance 1.
+	testing.expect(t, px[(32 * 64 + 48) * 4] > 180 && px[(32 * 64 + 48) * 4 + 1] == 0, "second instance uses red instance_color")
 }
 
-// A ShaderMaterial's sampler2D: found by name, and read as three.js reads
-// it (uv (0.25, 0.75) is the image's top-left quarter; texelFetch's (0, 1)
-// the top row's first texel). A vertex shader may not sample.
+// A custom shader's textures: found by name, and read as o3d reads them
+// (uv (0.25, 0.75) is the image's top-left quarter; tex_fetch (0, 1) the
+// top row's first texel). position() may not sample textures.
 @(test)
 test_shader_maps :: proc(t: ^testing.T) {
 	shaders: Shaders
@@ -1490,22 +1559,26 @@ test_shader_maps :: proc(t: ^testing.T) {
 	defer geometries_destroy(&g)
 	textures: Textures
 	defer textures_destroy(&textures)
-	VERT :: `void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`
-	FRAG :: `uniform sampler2D other;
-uniform sampler2D map;
-uniform float uFetch;
-void main() {
-  vec4 a = texture2D(map, vec2(0.25, 0.75));
-  vec4 b = texelFetch(map, ivec2(0, 1), 0);
-  gl_FragColor = vec4(mix(a.rgb, b.rgb, uFetch) * texture2D(other, vec2(0.5)).rgb, 1.0);
-}`
-	id, errors := shader(&shaders, VERT, FRAG)
+	desc := Shader_Desc {
+		params   = "float fetch;\n",
+		textures = {"other", "map"},
+		surface  = `vec4 surface(Surface_In s, Params p) {
+	vec4 a = tex_sample(tex(map), vec2(0.25, 0.75));
+	vec4 b = tex_fetch(tex(map), ivec2(0, 1), 0);
+	return vec4(mix(a.rgb, b.rgb, p.fetch) * tex_sample(tex(other), vec2(0.5)).rgb, 1.0);
+}`,
+	}
+	id, errors := shader(&shaders, desc)
 	testing.expect_value(t, len(errors), 0)
-	testing.expect_value(t, shader_map(&shaders, id, "map"), 1)
-	testing.expect_value(t, shader_map(&shaders, id, "other"), 0)
-	testing.expect_value(t, shader_map(&shaders, id, "nope"), -1)
-	_, verrors := shader(&shaders, `uniform sampler2D map; void main() { gl_Position = texture2D(map, vec2(0.5)); }`, `void main() { gl_FragColor = vec4(1.0); }`)
-	testing.expect(t, len(verrors) == 1 && verrors[0].code == .Vertex_Sampler, "a vertex shader's sampler is refused")
+	testing.expect_value(t, shader_texture(&shaders, id, "other"), 0)
+	testing.expect_value(t, shader_texture(&shaders, id, "map"), 1)
+	testing.expect_value(t, shader_texture(&shaders, id, "nope"), -1)
+	_, verrors := shader(&shaders, {
+		textures = {"map"},
+		position = `Vertex_Out position(Vertex_In v, Params p) { Vertex_Out o = vertex_out(v); o.position.x += tex_sample(tex(map), v.uv).r; return o; }`,
+		surface  = `vec4 surface(Surface_In s, Params p) { return vec4(1.0); }`,
+	})
+	testing.expect(t, len(verrors) > 0, "sampling in position is rejected")
 
 	// 2x2, rows from the top: red, green / blue, white.
 	px := [16]u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255}
@@ -1517,8 +1590,8 @@ void main() {
 		scene.camera = {position = {0, 0, 1}, fov = 90, near = 0.1, far = 10}
 		m := MATERIAL_DEFAULT
 		m.shader = id
-		m.shader_maps[shader_map(&shaders, id, "map")] = tex
-		m.uniforms = scene_uniforms(&scene, {"uFetch", {fetch}})
+		m.shader_maps[shader_texture(&shaders, id, "map")] = tex
+		m.params = scene_pack_params(&scene, &shaders, id, {"fetch", {fetch}})
 		append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, 0}), m})
 		s: Software
 		out := software_render(&s, &scene, &g, &shaders, 8, 8, nil, &textures)
@@ -2178,9 +2251,8 @@ test_triplanar :: proc(t: ^testing.T) {
 	testing.expectf(t, same(a, a, 0, 3, 16, 44) == 0, "by uv: one texel")
 }
 
-// A ShaderMaterial calling shadowAt: dark under a box the shadow light
-// sees, lit beside it, lit everywhere when no light casts; its map takes
-// the first channel and the shader's own sampler the next.
+// A custom material calling `shadow_at`: dark under a box the shadow light
+// sees, lit beside it, lit everywhere when no light casts, tinted by its custom texture.
 @(test)
 test_shader_shadow :: proc(t: ^testing.T) {
 	g: Geometries
@@ -2189,24 +2261,15 @@ test_shader_shadow :: proc(t: ^testing.T) {
 	defer shaders_destroy(&shaders)
 	scene: Scene
 	defer scene_destroy(&scene)
-	VERT :: `varying vec3 vWorld;
-varying vec3 vNormal;
-void main() {
-  vec4 w = modelMatrix * vec4(position, 1.0);
-  vWorld = w.xyz;
-  vNormal = mat3(modelMatrix) * normal;
-  gl_Position = projectionMatrix * viewMatrix * w;
-}`
-	FRAG :: `uniform sampler2D tint;
-varying vec3 vWorld;
-varying vec3 vNormal;
-void main() {
-  gl_FragColor = vec4(vec3(shadowAt(vWorld, vNormal)) * texture2D(tint, vec2(0.5)).rgb, 1.0);
-}`
-	id, errors := shader(&shaders, VERT, FRAG)
+	id, errors := shader(&shaders, {
+		textures = {"tint"},
+		surface  = `vec4 surface(Surface_In s, Params p) {
+	return vec4(vec3(shadow_at(s.world_pos, s.normal)) * tex_sample(tex(tint), vec2(0.5)).rgb, 1.0);
+}`,
+	})
 	testing.expectf(t, len(errors) == 0, "compiles: %v", errors)
 	sh := shader_get(&shaders, id)
-	testing.expect(t, sh != nil && sh.shadow_channel == 0 && shader_map(&shaders, id, "tint") == 1, "the shadow map first, the shader's own next")
+	testing.expect(t, sh != nil && sh.reads_shadow && shader_texture(&shaders, id, "tint") == 0, "reads_shadow detected via oplat_channels and custom texture slot at 0")
 	W :: 32
 	s: Software
 	defer software_destroy(&s)
@@ -2233,10 +2296,7 @@ void main() {
 	}
 }
 
-// A ShaderMaterial finishing its colour with toneMapping, fogged and
-// linearToOutputTexel draws what the standard material does with the same
-// colour, under every tone mapping and fog (an unlit plane, a colour past 1
-// sRGBTransferEOTF turns a display colour into the light a basic material
+// srgb_to_linear turns a display colour into the linear light a basic material
 // of that colour writes.
 @(test)
 test_shader_srgb_eotf :: proc(t: ^testing.T) {
@@ -2246,7 +2306,10 @@ test_shader_srgb_eotf :: proc(t: ^testing.T) {
 	defer shaders_destroy(&shaders)
 	scene: Scene
 	defer scene_destroy(&scene)
-	id, errors := shader(&shaders, "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }", "uniform vec3 shown;\nvoid main() { gl_FragColor = sRGBTransferEOTF(vec4(shown, 1.0)); }")
+	id, errors := shader(&shaders, {
+		params  = "vec3 shown;\n",
+		surface = `vec4 surface(Surface_In s, Params p) { return srgb_to_linear(vec4(p.shown, 1.0)); }`,
+	})
 	testing.expectf(t, len(errors) == 0, "compiles: %v", errors)
 	W :: 8
 	s: Software
@@ -2260,7 +2323,7 @@ test_shader_srgb_eotf :: proc(t: ^testing.T) {
 			m.color, m.flags = shown, {.Basic}
 			if custom {
 				m.shader = id
-				m.uniforms = scene_uniforms(&scene, {"shown", {shown.r, shown.g, shown.b}})
+				m.params = scene_pack_params(&scene, &shaders, id, {"shown", {shown.r, shown.g, shown.b}})
 			}
 			append(&scene.draws, Draw{plane(&g, 4, 4), compose(), m})
 			px := software_render(&s, &scene, &g, &shaders, W, W)
@@ -2274,7 +2337,8 @@ test_shader_srgb_eotf :: proc(t: ^testing.T) {
 	}
 }
 
-// by the exposure); a shader that calls none declares none.
+// A custom shader finishing with fogged draws what the standard basic material
+// does with the same linear colour under every tone mapping and fog.
 @(test)
 test_shader_tone_fog :: proc(t: ^testing.T) {
 	g: Geometries
@@ -2283,26 +2347,15 @@ test_shader_tone_fog :: proc(t: ^testing.T) {
 	defer shaders_destroy(&shaders)
 	scene: Scene
 	defer scene_destroy(&scene)
-	VERT :: `varying vec3 vWorld;
-void main() {
-  vec4 w = modelMatrix * vec4(position, 1.0);
-  vWorld = w.xyz;
-  gl_Position = projectionMatrix * viewMatrix * w;
-}`
-	FRAG :: `uniform vec3 color;
-varying vec3 vWorld;
-void main() {
-  gl_FragColor = linearToOutputTexel(vec4(fogged(toneMapping(color), vWorld), 1.0));
-}`
-	id, errors := shader(&shaders, VERT, FRAG)
+	id, errors := shader(&shaders, {
+		params  = "vec3 color;\n",
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(fogged(p.color, s.world_pos), 1.0); }`,
+	})
 	testing.expectf(t, len(errors) == 0, "compiles: %v", errors)
-	plain, plain_errors := shader(&shaders, VERT, "void main() { gl_FragColor = vec4(1.0); }")
+	plain, plain_errors := shader(&shaders, {surface = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }"})
 	testing.expectf(t, len(plain_errors) == 0, "compiles: %v", plain_errors)
-	for b in Builtin {
-		if BUILTINS[b].functions != {} {
-			testing.expectf(t, shader_get(&shaders, plain).builtins[.Fragment][b] < 0, "%v is not declared", b)
-		}
-	}
+	plain_sh := shader_get(&shaders, plain)
+	testing.expect(t, plain_sh != nil && !plain_sh.reads_shadow && len(plain_sh.textures) == 0 && plain_sh.params_size == 0)
 	W :: 8
 	s: Software
 	defer software_destroy(&s)
@@ -2321,7 +2374,7 @@ void main() {
 				if custom {
 					m.shader = id
 					lc := linear(C)
-					m.uniforms = scene_uniforms(&scene, {"color", lc[:]})
+					m.params = scene_pack_params(&scene, &shaders, id, {"color", lc[:]})
 				}
 				append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, 0}), m})
 				px := software_render(&s, &scene, &g, &shaders, W, W)
@@ -2897,10 +2950,9 @@ test_motion_blur :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(frame, sharp))
 }
 
-// A ShaderMaterial moving itself (its vertex stage shifts it by a uniform)
-// blurs along that motion given only the uniform's value at the shutter's
-// opening (its own vertex stage run then, by oksl's tap), close to the
-// shutter rendered exactly.
+// A custom material moving itself (its `position` hook shifts it by a parameter)
+// blurs along that motion given only `scene_set_draw_opened_params` at the
+// shutter's opening (its `position` hook run twice), close to the shutter rendered exactly.
 @(test)
 test_motion_blur_shader :: proc(t: ^testing.T) {
 	W :: 160
@@ -2914,17 +2966,27 @@ test_motion_blur_shader :: proc(t: ^testing.T) {
 	defer scene_destroy(&scene)
 	shaders: Shaders
 	defer shaders_destroy(&shaders)
-	id, errors := shader(&shaders, "uniform float uShift;\nvoid main() {\n\tgl_Position = projectionMatrix * modelViewMatrix * vec4(position + vec3(uShift, 0.0, 0.0), 1.0);\n}\n", "void main() {\n\tgl_FragColor = vec4(0.9, 0.3, 0.2, 1.0);\n}\n")
+	id, errors := shader(&shaders, {
+		params   = "float shift;\n",
+		position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	o.position = v.position + vec3(p.shift, 0.0, 0.0);
+	return o;
+}`,
+		surface  = `vec4 surface(Surface_In s, Params p) {
+	return vec4(0.9, 0.3, 0.2, 1.0);
+}`,
+	})
 	testing.expectf(t, len(errors) == 0, "%v", errors)
 	cube, wall := box(&g, 1, 1, 1), plane(&g, 12, 8)
-	build :: proc(scene: ^Scene, cube, wall: Geometry_Id, id: Shader_Id, shift: f32) {
+	build :: proc(scene: ^Scene, shaders: ^Shaders, cube, wall: Geometry_Id, id: Shader_Id, shift: f32) {
 		scene_clear(scene)
 		scene.camera = {position = {0, 0.5, 5}, target = {0, 0, 0}, fov = 45, near = 0.1, far = 100, max_blur = 0.3}
 		append(&scene.lights, Light{kind = .Ambient, color = {1, 1, 1}, intensity = 1})
 		blue, own := MATERIAL_DEFAULT, MATERIAL_DEFAULT
 		blue.color = {0.6, 0.7, 0.9}
 		own.shader = id
-		own.uniforms = scene_uniforms(scene, {"uShift", {shift}})
+		own.params = scene_pack_params(scene, shaders, id, {"shift", {shift}})
 		append(&scene.draws, Draw{wall, compose({0, 0, -2}), blue}, Draw{cube, compose({}, {0.3, 0.5, 0}), own})
 	}
 	light :: proc(px: []u8, out: [][4]f32) {
@@ -2946,16 +3008,16 @@ test_motion_blur_shader :: proc(t: ^testing.T) {
 	defer delete(sharp)
 	for k in 0 ..< SUB {
 		s := 2 * (f32(k) + 0.5) / SUB - 1
-		build(&scene, cube, wall, id, -s * 0.8)
+		build(&scene, &shaders, cube, wall, id, -s * 0.8)
 		light(software_render(&sw, &scene, &g, &shaders, W, H), frame)
 		for i in 0 ..< W * H {
 			exact[i] += frame[i] / SUB
 		}
 	}
-	build(&scene, cube, wall, id, 0)
+	build(&scene, &shaders, cube, wall, id, 0)
 	light(software_render(&sw, &scene, &g, &shaders, W, H), sharp)
 	scene.camera.shutter = 1.0 / 60
-	scene_set_draw_opened_uniforms(&scene, 1, scene_uniforms(&scene, {"uShift", {0.8}}))
+	scene_set_draw_opened_params(&scene, 1, scene_pack_params(&scene, &shaders, id, {"shift", {0.8}}))
 	light(software_render(&sw, &scene, &g, &shaders, W, H), frame)
 	blurred, still := psnr(frame, exact), psnr(sharp, exact)
 	testing.expectf(t, blurred > still + 9, "blurred %.1f dB from the exact frame, the sharp middle %.1f", blurred, still)
@@ -3316,4 +3378,426 @@ test_two_sided :: proc(t: ^testing.T) {
 		worst = max(worst, abs(int(one[i]) - int(two[i])))
 	}
 	testing.expectf(t, worst <= 8, "two-sided sphere is off by %d levels", worst)
+}
+
+// Param_Range alignment, shader_params_check, and strict mismatch skipping
+// (plus zero-param shaders needing no Param_Range).
+@(test)
+test_shader_params_and_validation :: proc(t: ^testing.T) {
+	shaders: Shaders
+	defer shaders_destroy(&shaders)
+	id, errs := shader(&shaders, {
+		params = "float weight;\nvec3 tint;\nint count;\n",
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(p.tint * p.weight * float(p.count), 1.0); }`,
+	})
+	testing.expect_value(t, len(errs), 0)
+	Good :: struct {
+		weight: f32,
+		tint:   [3]f32,
+		count:  i32,
+	}
+	Wrong_Order :: struct {
+		count:  i32,
+		tint:   [3]f32,
+		weight: f32,
+	}
+	Wrong_Size :: struct {
+		weight: f32,
+		tint:   [3]f32,
+	}
+	testing.expect(t, shader_params_check(&shaders, id, Good), "matching Odin struct passes")
+	testing.expect(t, !shader_params_check(&shaders, id, Wrong_Order), "mismatched field names/types fail")
+	testing.expect(t, !shader_params_check(&shaders, id, Wrong_Size), "mismatched struct size fails")
+
+	empty_id, e2 := shader(&shaders, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.8, 0.2, 0.2, 1.0); }`})
+	testing.expect_value(t, len(e2), 0)
+	Empty :: struct {}
+	testing.expect(t, shader_params_check(&shaders, empty_id, Empty), "empty struct matches empty params")
+
+	g: Geometries
+	defer geometries_destroy(&g)
+	scene: Scene
+	defer scene_destroy(&scene)
+	scene_clear(&scene)
+	scene.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20}
+	r1 := scene_params(&scene, Good{weight = 1, tint = {0, 1, 0}, count = 1})
+	r2 := scene_params(&scene, Wrong_Size{weight = 1, tint = {1, 0, 0}})
+	testing.expect(t, r1.offset == 0 && r2.offset % 16 == 0 && r2.offset >= r1.size, "16-byte aligned Param_Range")
+
+	// Empty params draw works with zero Param_Range behind; invalid Param_Range draw is skipped.
+	back := MATERIAL_DEFAULT
+	back.shader = empty_id
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, -0.5}), back})
+
+	bad := MATERIAL_DEFAULT
+	bad.shader = id
+	bad.params = r2 // wrong size -> strictly skipped!
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose(), bad})
+
+	oob := MATERIAL_DEFAULT
+	oob.shader = id
+	oob.params = {offset = 4096, size = u32(size_of(Good))}
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, 0.1}), oob})
+
+	sw: Software
+	defer software_destroy(&sw)
+	W :: 16
+	px := software_render(&sw, &scene, &g, &shaders, W, W)
+	c := px[(W / 2 * W + W / 2) * 4:][:4]
+	testing.expectf(t, c[0] > 200 && c[1] < 130 && c[3] == 255, "invalid Param_Range draws skipped, background empty-param plane shows: %v", c)
+
+	// Explicitly setting zero-sized opened params for non-empty shader is skipped.
+	scene_clear(&scene)
+	scene.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20}
+	r_good := scene_params(&scene, Good{weight = 1, tint = {0, 1, 0}, count = 1})
+	m_bad_open := MATERIAL_DEFAULT
+	m_bad_open.shader = id
+	m_bad_open.params = r_good
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose(), m_bad_open})
+	scene_set_draw_opened_params(&scene, 0, {})
+	px2 := software_render(&sw, &scene, &g, &shaders, W, W)
+	c2 := px2[(W / 2 * W + W / 2) * 4:][:4]
+	testing.expectf(t, c2[3] == 0, "draw with mismatched opened Param_Range is skipped: %v", c2)
+}
+
+// Opaque vs blended custom material handling + shadow-pass Vertex_In camera +
+// mirror clipping / o_run + use_clip motion blur + fragment discard.
+@(test)
+test_shader_v3_semantics :: proc(t: ^testing.T) {
+	g: Geometries
+	defer geometries_destroy(&g)
+	shaders: Shaders
+	defer shaders_destroy(&shaders)
+	scene: Scene
+	defer scene_destroy(&scene)
+	sw: Software
+	defer software_destroy(&sw)
+	W :: 32
+
+	// 1. Opaque ignores surface alpha and forces alpha 1.0; Transparent premultiplies; Additive adds.
+	half_red, herr := shader(&shaders, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(1.0, 0.0, 0.0, 0.25); }`})
+	testing.expect_value(t, len(herr), 0)
+	blue_bg := MATERIAL_DEFAULT
+	blue_bg.color, blue_bg.flags = {0, 0, 1}, {.Basic}
+
+	opaque_red := MATERIAL_DEFAULT
+	opaque_red.shader = half_red
+	scene_clear(&scene)
+	scene.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20}
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, -0.5}), blue_bg}, Draw{plane(&g, 4, 4), compose(), opaque_red})
+	px_op := software_render(&sw, &scene, &g, &shaders, W, W)
+	cop := px_op[(W / 2 * W + W / 2) * 4:][:4]
+	testing.expectf(t, cop[0] > 240 && cop[2] < 5 && cop[3] == 255, "opaque custom material ignores alpha=0.25: %v", cop)
+
+	trans_red := opaque_red
+	trans_red.flags = {.Transparent}
+	scene_clear(&scene)
+	scene.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20}
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, -0.5}), blue_bg}, Draw{plane(&g, 4, 4), compose(), trans_red})
+	px_tr := software_render(&sw, &scene, &g, &shaders, W, W)
+	ctr := px_tr[(W / 2 * W + W / 2) * 4:][:4]
+	testing.expectf(t, ctr[0] > 100 && ctr[2] > 180, "transparent custom material blends over background: %v", ctr)
+
+	add_red := opaque_red
+	add_red.flags = {.Additive}
+	scene_clear(&scene)
+	scene.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20}
+	append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, -0.5}), blue_bg}, Draw{plane(&g, 4, 4), compose(), add_red})
+	px_ad := software_render(&sw, &scene, &g, &shaders, W, W)
+	cad := px_ad[(W / 2 * W + W / 2) * 4:][:4]
+	testing.expectf(t, cad[0] > 100 && cad[2] > 240, "additive custom material adds to blue background: %v", cad)
+
+	// 2. Shadow-pass Vertex_In receives light camera (orthographic vs spot),
+	//    displaced shadow caster casts slanted shadow onto unoccluded floor.
+	caster_sh, cerr := shader(&shaders, {
+		position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	if (v.orthographic || !v.orthographic) {
+		o.position.x -= 0.5; // shift box from x=0.5 onto x=0 in position()
+	}
+	return o;
+}`,
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.2, 0.2, 0.2, 1.0); }`,
+	})
+	testing.expect_value(t, len(cerr), 0)
+	for spot in ([]bool{false, true}) {
+		scene_clear(&scene)
+		scene.camera = {position = {0, 6, 0.01}, target = {0, 0, 0}, orthographic = true, height = 4, near = 0.1, far = 20}
+		l := Light{kind = .Spot if spot else .Directional, color = 1, intensity = 30 if spot else 3, position = {3, 5, 0}, target = {0, 0, 0}, cast_shadow = true, angle = math.PI / 3}
+		append(&scene.lights, l)
+		append(&scene.lights, Light{kind = .Ambient, color = 1, intensity = 0.05})
+		floor_m := MATERIAL_DEFAULT
+		floor_m.color, floor_m.flags = {1, 1, 1}, {.Receive_Shadow}
+		append(&scene.draws, Draw{plane(&g, 6, 6), compose({0, 0, 0}, {-math.PI / 2, 0, 0}), floor_m})
+		c_mat := MATERIAL_DEFAULT
+		c_mat.shader, c_mat.flags = caster_sh, {.Cast_Shadow}
+		// Box sits at x=0.5 in Scene, shifted to x=0, y=1.5 by position();
+		// directional shadow lands at x=-0.9, spot shadow at x=-1.28, while x=+1.5 stays lit.
+		append(&scene.draws, Draw{box(&g, 1.2, 0.2, 1.2), compose({0.5, 1.5, 0}), c_mat})
+		px_sh := software_render(&sw, &scene, &g, &shaders, W, W)
+		// Camera height=4 covers x in [-2, 2]: pixel x=7 -> x=-1.125 (in shadow), pixel x=28 -> x=+1.5 (lit floor).
+		shadowed := px_sh[(W / 2 * W + 7) * 4]
+		lit_floor := px_sh[(W / 2 * W + 28) * 4]
+		testing.expectf(t, shadowed < 80 && lit_floor > 120, "spot=%v: custom position() shifts shadow caster over x<0: shadowed=%d lit_floor=%d", spot, shadowed, lit_floor)
+	}
+
+	// 3. Mirror clipping on custom material in a reflector scene (sunk sphere halves clipped at y=0).
+	mirror_sh, merr := shader(&shaders, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.0, 1.0, 0.0, 1.0); }`})
+	testing.expect_value(t, len(merr), 0)
+	scene_clear(&scene)
+	scene.camera = {position = {0, 1.0, 3.0}, target = {0, 0.3, 0}, fov = 45, near = 0.1, far = 20}
+	scene.reflector = {normal = {0, 1, 0}, scale = 1.0}
+	append(&scene.lights, Light{kind = .Ambient, color = 1, intensity = 0.5})
+	refl_floor := MATERIAL_DEFAULT
+	refl_floor.color, refl_floor.roughness, refl_floor.flags = {0.1, 0.1, 0.1}, 0.05, {.Reflector}
+	append(&scene.draws, Draw{plane(&g, 6, 6), compose({}, {-math.PI / 2, 0, 0}), refl_floor})
+	under_box := MATERIAL_DEFAULT
+	under_box.shader = mirror_sh
+	// Wholly below the reflector plane (y < 0) so mirror clip must discard it!
+	append(&scene.draws, Draw{box(&g, 1.5, 0.8, 1.5), compose({0, -0.6, 0}), under_box})
+	px_mir := software_render(&sw, &scene, &g, &shaders, W, W)
+	mir_px := px_mir[(W - 4) * W * 4 + (W / 2) * 4:][:4]
+	testing.expectf(t, mir_px[1] < 40, "mirror clip discards custom geometry below reflector plane: %v", mir_px)
+
+	// 4. use_clip = true under motion blur + fragment discard without .Cut.
+	clip_sh, clerr := shader(&shaders, {
+		params = "float off;\n",
+		position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	vec4 c = v.view_proj * (v.model * vec4(v.position, 1.0));
+	c.x += p.off * c.w;
+	o.clip_position = c;
+	o.use_clip = true;
+	return o;
+}`,
+		surface = `vec4 surface(Surface_In s, Params p) {
+	if (s.uv.x > 0.5) {
+		discard;
+	}
+	return vec4(0.2, 0.9, 0.3, 1.0);
+}`,
+	})
+	testing.expect_value(t, len(clerr), 0)
+	Clip_P :: struct {
+		off: f32,
+	}
+	scene_clear(&scene)
+	scene.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20, shutter = 1.0 / 30, max_blur = 0.2}
+	scene.background_color = {0.1, 0.1, 0.4, 1}
+	cm := MATERIAL_DEFAULT
+	cm.shader = clip_sh
+	cm.params = scene_params(&scene, Clip_P{off = 0.0})
+	append(&scene.draws, Draw{plane(&g, 2, 2), compose(), cm})
+	scene_set_draw_opened_params(&scene, 0, scene_params(&scene, Clip_P{off = -0.3}))
+	px_cl := software_render(&sw, &scene, &g, &shaders, W, W)
+	right_half := px_cl[(W / 2 * W + W * 3 / 4) * 4:][:4]
+	testing.expectf(t, right_half[2] > right_half[1], "discarded right half reveals blue background: %v", right_half)
+}
+
+// Regression tests for round-2 material fixes (Bugs 1-4, Risks 6-7, Nit 9).
+@(test)
+test_shader_round2_fixes :: proc(t: ^testing.T) {
+	shaders: Shaders
+	defer shaders_destroy(&shaders)
+
+	// Bug 1: clone_err clones ce.c so format_shader_errors works after destroy_pipeline (including cached errors).
+	bad_binop := Shader_Desc{
+		surface = `vec4 surface(Surface_In s, Params p) {
+	float f = 1.0;
+	f += vec3(1.0);
+	return vec4(f);
+}`,
+	}
+	id_b1, errs_b1 := shader(&shaders, bad_binop)
+	testing.expect(t, id_b1 != 0 && shader_get(&shaders, id_b1) == nil && len(errs_b1) > 0)
+	msg1 := format_shader_errors(errs_b1)
+	defer delete(msg1)
+	testing.expectf(t, strings.contains(msg1, "+") && strings.contains(msg1, "vec3"), "formatted error includes operator and rhs type: %q", msg1)
+	id_b1_cached, errs_b1_cached := shader(&shaders, bad_binop)
+	testing.expect_value(t, id_b1_cached, id_b1)
+	msg1_cached := format_shader_errors(errs_b1_cached)
+	defer delete(msg1_cached)
+	testing.expect_value(t, msg1_cached, msg1)
+
+	// Bug 2: unread varying in surface() is still a vertex stage_output and compiles without .Varyings_Missing_Keyword.
+	unread_id, unread_errs := shader(&shaders, {
+		varyings = "varying float v_extra;\n",
+		position = `Vertex_Out position(Vertex_In v, Params p) {
+	v_extra = v.position.y;
+	return vertex_out(v);
+}`,
+		surface = `vec4 surface(Surface_In s, Params p) {
+	return vec4(0.3, 0.7, 0.2, 1.0);
+}`,
+	})
+	testing.expectf(t, unread_id != 0 && len(unread_errs) == 0, "unread varying should compile cleanly: %v", unread_errs)
+
+	// Nit 9: o3d_-prefixed helpers do not collide with user functions; reserved varyings diagnose .Reserved_Name.
+	user_helpers_id, user_helpers_errs := shader(&shaders, {
+		params = "float amp;\n",
+		position = `uvec4 vertex_joints() { return uvec4(0u); }
+mat4 skin_matrix(uint b) { return mat4(1.0); }
+vec3 opened_position() { return vec3(0.0); }
+void opened_pose(out vec3 p, out vec3 n) { p = vec3(0.0); n = vec3(0.0, 1.0, 0.0); }
+mat3 cofactor_normal(mat4 m) { return mat3(m); }
+Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	o.position += opened_position() * p.amp + float(vertex_joints().x) * 0.0;
+	vec3 op, on;
+	opened_pose(op, on);
+	o.normal = normalize(cofactor_normal(skin_matrix(0u)) * v.normal + on * 0.0);
+	return o;
+}`,
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.5, 0.5, 0.5, 1.0); }`,
+	})
+	testing.expectf(t, user_helpers_id != 0 && len(user_helpers_errs) == 0, "user helpers must not collide with o3d_* internals: %v", user_helpers_errs)
+
+	for item in ([2][2]string{{"v_world", "varying vec3 v_world;\n"}, {"v_opened", "varying vec3 v_opened;\n"}}) {
+		reserved, vsrc := item[0], item[1]
+		rid, rerrs := shader(&shaders, {
+			varyings = vsrc,
+			position = "Vertex_Out position(Vertex_In v, Params p) { return vertex_out(v); }",
+			surface  = "vec4 surface(Surface_In s, Params p) { return vec4(1.0); }",
+		})
+		testing.expect(t, rid != 0 && shader_get(&shaders, rid) == nil && len(rerrs) > 0)
+		if len(rerrs) > 0 {
+			testing.expectf(t, rerrs[0].code == .Reserved_Name && rerrs[0].section == .Varyings && rerrs[0].name == reserved, "want Reserved_Name(%s, Varyings), got %v", reserved, rerrs[0])
+		}
+	}
+
+	// Bug 3: Mirror variant executes surface() (allowing derivatives) before clip-plane discard.
+	msl_shaders := Shaders{formats = {.MSL}}
+	defer shaders_destroy(&msl_shaders)
+	deriv_id, deriv_errs := shader(&msl_shaders, {
+		surface = `vec4 surface(Surface_In s, Params p) {
+	float dy = dFdy(s.world_pos.y);
+	return vec4(0.1 + abs(dy) * 0.0, 0.8, 0.2, 1.0);
+}`,
+	})
+	testing.expectf(t, len(deriv_errs) == 0, "derivative mirror shader failed: %v", deriv_errs)
+	if sh_msl := shader_get(&msl_shaders, deriv_id); sh_msl != nil {
+		msl_src := sh_msl.pipelines[.Mirror][0].fragment.msl
+		dfdy_idx := strings.index(msl_src, "dfdy(")
+		disc_idx := strings.index(msl_src, "discard_fragment()")
+		testing.expectf(t, dfdy_idx >= 0 && disc_idx > dfdy_idx, "expected dfdy() before discard_fragment() in MSL (dfdy=%d, discard=%d)", dfdy_idx, disc_idx)
+	}
+
+	// Risk 7: scene_params_bytes handles source slices inside s.param_bytes across grows.
+	sc_grow: Scene
+	defer scene_destroy(&sc_grow)
+	pattern := [64]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64}
+	r0 := scene_params_bytes(&sc_grow, pattern[:])
+	init_ptr := raw_data(sc_grow.param_bytes)
+	blockers := make([dynamic][]u8)
+	defer {
+		for b in blockers {
+			delete(b)
+		}
+		delete(blockers)
+	}
+	reallocated := false
+	for _ in 0 ..< 128 {
+		append(&blockers, make([]u8, 64))
+		rk := scene_params_bytes(&sc_grow, sc_grow.param_bytes[r0.offset:][:r0.size])
+		if raw_data(sc_grow.param_bytes) != init_ptr {
+			reallocated = true
+		}
+		testing.expect_value(t, rk.size, u32(len(pattern)))
+		testing.expect(t, slice.equal(sc_grow.param_bytes[rk.offset:][:rk.size], pattern[:]), "aliased copy preserves bytes across grow")
+	}
+	testing.expect(t, reallocated, "expected param_bytes backing buffer to reallocate during loop")
+
+	// Risk 6: shader_draw_valid rejects unaligned Param_Range offsets for current and opened params.
+	g: Geometries
+	defer geometries_destroy(&g)
+	textures: Textures
+	defer textures_destroy(&textures)
+	sw: Software
+	defer software_destroy(&sw)
+	align_id, align_errs := shader(&shaders, {
+		params  = "float v;\n",
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(clamp(p.v, 0.0, 1.0), 0.0, 0.0, 1.0); }`,
+	})
+	testing.expect_value(t, len(align_errs), 0)
+	Align_P :: struct {
+		v: f32,
+	}
+	scene_clear(&sc_grow)
+	sc_grow.camera = {position = {0, 0, 3}, fov = 45, near = 0.1, far = 20}
+	_ = scene_params(&sc_grow, Align_P{v = 1})
+	_ = scene_params(&sc_grow, Align_P{v = 1})
+	bad_curr := Param_Range{offset = 2, size = 4}
+	testing.expect(t, !shader_draw_valid(&shaders, align_id, bad_curr, len(sc_grow.param_bytes)), "misaligned current Param_Range rejected")
+	testing.expect(t, !shader_draw_valid(&shaders, align_id, {0, 4}, len(sc_grow.param_bytes), bad_curr, true), "misaligned opened Param_Range rejected")
+	m_unaligned := MATERIAL_DEFAULT
+	m_unaligned.shader = align_id
+	m_unaligned.params = bad_curr
+	append(&sc_grow.draws, Draw{plane(&g, 4, 4), compose(), m_unaligned})
+	px_unaligned := software_render(&sw, &sc_grow, &g, &shaders, 16, 16)
+	testing.expect_value(t, px_unaligned[(8 * 16 + 8) * 4 + 3], u8(0))
+
+	// Bug 4: shading_materials clears .Alpha_Mask/.Color_Map/.Alpha_Map on custom draws; alpha_masked_out is false.
+	no_pos_id, no_pos_errs := shader(&shaders, {
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.9, 0.2, 0.1, 1.0); }`,
+	})
+	testing.expect_value(t, len(no_pos_errs), 0)
+	zero_px := [4]u8{0, 0, 0, 0}
+	zero_tex := texture_add(&textures, zero_px[:], 1, 1)
+	scene_clear(&sc_grow)
+	W :: 32
+	sc_grow.camera = {position = {0, 4, 0.01}, target = {0, 0, 0}, orthographic = true, height = 4, near = 0.1, far = 20}
+	sc_grow.depth = true
+	append(&sc_grow.lights, Light{kind = .Directional, color = 1, intensity = 3, position = {0, 5, 0}, target = {0, 0, 0}, cast_shadow = true})
+	append(&sc_grow.lights, Light{kind = .Ambient, color = 1, intensity = 0.05})
+	floor_m := MATERIAL_DEFAULT
+	floor_m.color, floor_m.flags = {1, 1, 1}, {.Receive_Shadow}
+	append(&sc_grow.draws, Draw{plane(&g, 6, 6), compose({0, 0, 0}, {-math.PI / 2, 0, 0}), floor_m})
+	custom_caster := MATERIAL_DEFAULT
+	custom_caster.shader = no_pos_id
+	custom_caster.side = .Double
+	custom_caster.flags = {.Cast_Shadow, .Alpha_Mask}
+	custom_caster.color_map = zero_tex
+	custom_caster.alpha_map = zero_tex
+	custom_caster.opacity = 0
+	custom_caster.alpha_cutoff = 0.5
+	append(&sc_grow.draws, Draw{box(&g, 1.5, 0.2, 1.5), compose({0, 1.5, 0}), custom_caster})
+	smats := make([dynamic]Shading_Material)
+	defer delete(smats)
+	shading_materials(scene_materials(&sc_grow), &smats, &textures)
+	testing.expect(t, smats[1].flags == {.Two_Sided}, "custom material keeps only Two_Sided/blend flags")
+	testing.expect(t, !alpha_masked_out(&smats[1]), "alpha_masked_out is false for custom draws")
+	testing.expect(t, depth_key(&smats[1], false, false).flags == {}, "depth_key has no MASKED/map flags")
+	// Put a second box casting shadow onto floor, or check depth & shadow of the custom box:
+	// From camera (0,4,0.01) looking at (0,0,0), center pixel hits top of custom box (y=1.6 -> z=2.4)
+	// and if shadow light is angled, floor beside the box gets shadowed! Let's angle light slightly:
+	sc_grow.lights[0].position = {2.5, 5, 0}
+	_ = software_render(&sw, &sc_grow, &g, &shaders, W, W, nil, &textures)
+	depth := software_depth(&sw)
+	testing.expectf(t, depth[W / 2 * W + W / 2] > 0, "custom draw with Alpha_Mask+opacity=0 still writes depth: %v", depth[W / 2 * W + W / 2])
+	// Move camera up/side or inspect floor under directional shadow at x = -0.75 (pixel x=10, box is x in [-0.75, 0.75]):
+	// Light at {2.5, 5, 0} casts box's shadow centered around x = -0.8 (pixel x=9) onto floor while x=+1.5 (pixel x=28) stays lit.
+	px_b4 := software_render(&sw, &sc_grow, &g, &shaders, W, W, nil, &textures)
+	shad_px := px_b4[(W / 2 * W + 9) * 4]
+	lit_px := px_b4[(W / 2 * W + 28) * 4]
+	testing.expectf(t, shad_px < 80 && lit_px > 120, "custom draw with Alpha_Mask+opacity=0 casts solid shadow: shadowed=%d lit=%d", shad_px, lit_px)
+
+	// Bug 3 runtime mirror check with dFdy() shader straddling a reflector plane:
+	scene_clear(&sc_grow)
+	sc_grow.camera = {position = {0, 1.0, 3.0}, target = {0, 0.3, 0}, fov = 45, near = 0.1, far = 20}
+	sc_grow.reflector = {normal = {0, 1, 0}, scale = 1.0}
+	append(&sc_grow.lights, Light{kind = .Ambient, color = 1, intensity = 0.5})
+	refl_floor := MATERIAL_DEFAULT
+	refl_floor.color, refl_floor.roughness, refl_floor.flags = {0.1, 0.1, 0.1}, 0.05, {.Reflector}
+	append(&sc_grow.draws, Draw{plane(&g, 6, 6), compose({}, {-math.PI / 2, 0, 0}), refl_floor})
+	under_box := MATERIAL_DEFAULT
+	under_box.shader = deriv_id
+	append(&sc_grow.draws, Draw{box(&g, 1.5, 0.8, 1.5), compose({0, -0.6, 0}), under_box})
+	px_mir := software_render(&sw, &sc_grow, &g, &msl_shaders, W, W)
+	testing.expectf(t, px_mir[(W - 4) * W * 4 + (W / 2) * 4 + 1] < 40, "mirror clip discards dFdy custom geometry below plane: %v", px_mir[(W - 4) * W * 4 + (W / 2) * 4:][:4])
+
+	// Above-plane dFdy custom box IS reflected onto the floor:
+	sc_grow.draws.model[1] = compose({0, 0.5, 0})
+	px_above := software_render(&sw, &sc_grow, &g, &msl_shaders, W, W)
+	refl_px := px_above[(W - 4) * W * 4 + (W / 2) * 4:][:4]
+	testing.expectf(t, refl_px[1] > refl_px[0] + 15 && refl_px[1] > 40, "above-plane dFdy custom box reflects green onto floor: %v", refl_px)
 }

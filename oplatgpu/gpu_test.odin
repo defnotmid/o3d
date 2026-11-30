@@ -94,15 +94,14 @@ expect_parity :: proc(t: ^testing.T, name: string) {
 		return
 	}
 	defer end_gpu(t, &g)
-	psnr, gpu_px, cpu_px, skipped, err := parity_check(&g, c)
+	psnr, gpu_px, cpu_px, err := parity_check(&g, c)
 	defer delete(gpu_px)
 	defer delete(cpu_px)
-	testing.expect(t, !skipped, "built-in parity test should not skip")
 	testing.expectf(t, err == "", "%s", err)
 	testing.expectf(t, err != "" || psnr > PARITY_MIN_PSNR, "%s: PSNR %.1f dB", name, psnr)
 }
 
-// Exercises scenes whose only ShaderMaterials are extra objects unrelated to the
+// Exercises scenes whose custom materials are extra objects unrelated to the
 // built-in mirror reflection, depth-of-field, or motion+bloom post pipeline under test.
 @(private = "file")
 expect_builtin_subset :: proc(t: ^testing.T, name: string) {
@@ -308,12 +307,9 @@ test_gpu_reused_across_tables :: proc(t: ^testing.T) {
 	}
 	defer end_gpu(t, &g)
 	for c in parity.PARITY_CASES {
-		psnr, gpu_px, cpu_px, skipped, err := parity_check(&g, c)
+		psnr, gpu_px, cpu_px, err := parity_check(&g, c)
 		delete(gpu_px)
 		delete(cpu_px)
-		if skipped {
-			continue
-		}
 		testing.expectf(t, err == "" && psnr > PARITY_MIN_PSNR, "%s after the others: %s PSNR %.1f dB", c.name, err, psnr)
 	}
 }
@@ -2241,4 +2237,203 @@ test_aba_fresh_recorder_reinit :: proc(t: ^testing.T) {
 		gpu.wait(g.device, gpu.submit(&rec2))
 	}
 	testing.expectf(t, len(job2.slabs) <= 2, "begin per frame grew job slabs to %d", len(job2.slabs))
+}
+
+// Custom materials: multi-job prepare/record with distinct Param_Range values,
+// late external texture binding on shader_maps, morphed position hook, blending,
+// Param_Range mismatch skipping, and Shaders generation reset/retirement.
+@(test)
+test_custom_materials_gpu :: proc(t: ^testing.T) {
+	g: GPU
+	if !test_gpu(t, &g) {
+		return
+	}
+	defer end_gpu(t, &g)
+
+	W, H :: u32(64), u32(64)
+	out_a := target(&g, W, H)
+	out_b := target(&g, W, H)
+	defer {
+		flush(&g)
+		if out_a != 0 do gpu.texture_destroy(g.device, out_a)
+		if out_b != 0 do gpu.texture_destroy(g.device, out_b)
+	}
+
+	shaders := o3d.Shaders{formats = shader_formats(&g)}
+	defer o3d.shaders_destroy(&shaders)
+	geos: o3d.Geometries
+	defer o3d.geometries_destroy(&geos)
+
+	Color_P :: struct {
+		tint: [3]f32,
+	}
+	tint_id, terr := o3d.shader(&shaders, {
+		params  = "vec3 tint;\n",
+		surface = `vec4 surface(Surface_In s, Params p) { return vec4(p.tint, 1.0); }`,
+	})
+	testing.expect_value(t, len(terr), 0)
+
+	// 1. Two jobs prepared before either is recorded keep distinct Param_Range bytes.
+	sa, sb: o3d.Scene
+	defer o3d.scene_destroy(&sa)
+	defer o3d.scene_destroy(&sb)
+	plane_geo := o3d.plane(&geos, 4, 4)
+	for sc in ([2]struct {
+		sc:  ^o3d.Scene,
+		col: [3]f32,
+	}{{&sa, {0, 1, 0}}, {&sb, {0, 0, 1}}}) {
+		sc.sc.camera = {position = {0, 0, 2}, fov = 50, near = 0.1, far = 20}
+		m := o3d.MATERIAL_DEFAULT
+		m.shader = tint_id
+		m.params = o3d.scene_params(sc.sc, Color_P{tint = sc.col})
+		append(&sc.sc.draws, o3d.Draw{plane_geo, o3d.compose(), m})
+	}
+	ja, jb: Job
+	defer job_destroy(&g, &ja)
+	defer job_destroy(&g, &jb)
+	testing.expect_value(t, prepare(&g, &ja, &sa, &geos, &shaders, W, H), o3d.Error.None)
+	testing.expect_value(t, prepare(&g, &jb, &sb, &geos, &shaders, W, H), o3d.Error.None)
+	rec: gpu.Recorder
+	testing.expect_value(t, gpu.recorder_init(g.device, &rec), gpu.Error.None)
+	defer gpu.recorder_destroy(&rec)
+	gpu.begin(&rec)
+	testing.expect_value(t, record(&g, &jb, out_b, &rec), o3d.Error.None)
+	testing.expect_value(t, record(&g, &ja, out_a, &rec), o3d.Error.None)
+	gpu.wait(g.device, gpu.submit(&rec))
+	px_a, _ := read(&g, out_a, W, H)
+	px_b, _ := read(&g, out_b, W, H)
+	defer delete(px_a)
+	defer delete(px_b)
+	mid := (H / 2 * W + W / 2) * 4
+	testing.expectf(t, px_a[mid + 1] > 240 && px_a[mid + 2] < 5, "job A green: %v", px_a[mid:][:4])
+	testing.expectf(t, px_b[mid + 2] > 240 && px_b[mid + 1] < 5, "job B blue: %v", px_b[mid:][:4])
+
+	// 2. Late external texture binding on shader_maps between prepare() and record().
+	ext_id, eerr := o3d.shader(&shaders, {
+		textures = {"albedo"},
+		surface  = `vec4 surface(Surface_In s, Params p) { return vec4(tex_sample(tex(albedo), s.uv).rgb, 1.0); }`,
+	})
+	testing.expect_value(t, len(eerr), 0)
+	textures: o3d.Textures
+	defer o3d.textures_destroy(&textures)
+	ext_handle := o3d.texture_add_external(&textures, 1, 1)
+	sc_ext: o3d.Scene
+	defer o3d.scene_destroy(&sc_ext)
+	sc_ext.camera = {position = {0, 0, 2}, fov = 50, near = 0.1, far = 20}
+	m_ext := o3d.MATERIAL_DEFAULT
+	m_ext.shader = ext_id
+	m_ext.shader_maps[o3d.shader_texture(&shaders, ext_id, "albedo")] = ext_handle
+	append(&sc_ext.draws, o3d.Draw{plane_geo, o3d.compose(), m_ext})
+
+	j_ext: Job
+	defer job_destroy(&g, &j_ext)
+	testing.expect_value(t, prepare(&g, &j_ext, &sc_ext, &geos, &shaders, W, H, &textures), o3d.Error.None)
+	ext_gpu_tex, _ := gpu.texture_create(g.device, {width = 1, height = 1, format = COLOR_FORMAT, usage = {.Sampled, .Color_Target}})
+	defer {
+		flush(&g)
+		if ext_gpu_tex != 0 do gpu.texture_destroy(g.device, ext_gpu_tex)
+	}
+	gpu.begin(&rec)
+	gpu.pass_begin(&rec, {colors = {{texture = ext_gpu_tex, load = .Clear, store = .Store, clear = {0.9, 0.2, 0.1, 1}}, {}, {}, {}}})
+	gpu.viewport(&rec, {0, 0, 1, 1})
+	gpu.scissor(&rec, {0, 0, 1, 1})
+	gpu.pass_end(&rec)
+	gpu.barrier(&rec, {.Color_Output}, {.Fragment})
+	gpu.wait(g.device, gpu.submit(&rec))
+	texture_set_external(&g, &textures, ext_handle, ext_gpu_tex)
+	gpu.begin(&rec)
+	testing.expect_value(t, record(&g, &j_ext, out_a, &rec), o3d.Error.None)
+	gpu.wait(g.device, gpu.submit(&rec))
+	px_ext, _ := read(&g, out_a, W, H)
+	defer delete(px_ext)
+	testing.expectf(t, px_ext[mid] > 230 && px_ext[mid + 1] > 100 && px_ext[mid + 2] < 100, "late-bound external custom map sampled linear red: %v", px_ext[mid:][:4])
+
+	// 3. Mismatched Param_Range cleanly skips draw without validation errors.
+	sc_bad: o3d.Scene
+	defer o3d.scene_destroy(&sc_bad)
+	sc_bad.camera = {position = {0, 0, 2}, fov = 50, near = 0.1, far = 20}
+	sc_bad.background_color = {0.2, 0.2, 0.8, 1}
+	m_bad := o3d.MATERIAL_DEFAULT
+	m_bad.shader = tint_id
+	m_bad.params = {offset = 0, size = 4} // wrong size (needs 12)
+	append(&sc_bad.draws, o3d.Draw{plane_geo, o3d.compose(), m_bad})
+	testing.expect_value(t, render(&g, &sc_bad, &geos, &shaders, out_a, W, H), o3d.Error.None)
+	px_bad, _ := read(&g, out_a, W, H)
+	defer delete(px_bad)
+	testing.expectf(t, px_bad[mid + 2] > 180 && px_bad[mid + 1] < 140, "mismatched Param_Range skipped, background shows: %v", px_bad[mid:][:4])
+
+	// 4. Shaders generation change invalidates stale prepared jobs and retires old pipelines safely.
+	j_stale: Job
+	defer job_destroy(&g, &j_stale)
+	testing.expect_value(t, prepare(&g, &j_stale, &sa, &geos, &shaders, W, H), o3d.Error.None)
+	shaders2 := o3d.Shaders{formats = shader_formats(&g)}
+	defer o3d.shaders_destroy(&shaders2)
+	id2, _ := o3d.shader(&shaders2, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(1.0, 0.8, 0.0, 1.0); }`})
+	testing.expect(t, id2 != 0 && shaders2.generation != shaders.generation)
+	sc_new: o3d.Scene
+	defer o3d.scene_destroy(&sc_new)
+	sc_new.camera = {position = {0, 0, 2}, fov = 50, near = 0.1, far = 20}
+	m_new := o3d.MATERIAL_DEFAULT
+	m_new.shader = id2
+	append(&sc_new.draws, o3d.Draw{plane_geo, o3d.compose(), m_new})
+	testing.expect_value(t, render(&g, &sc_new, &geos, &shaders2, out_a, W, H), o3d.Error.None)
+	gpu.begin(&rec)
+	testing.expect_value(t, record(&g, &j_stale, out_b, &rec), o3d.Error.Not_Prepared)
+	gpu.wait(g.device, gpu.submit(&rec))
+
+	// 5. Bug 4: custom material without position ignores .Alpha_Mask/.Color_Map/.Alpha_Map/opacity=0 in depth and shadow passes.
+	no_pos_id, nperr := o3d.shader(&shaders2, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.9, 0.2, 0.1, 1.0); }`})
+	testing.expect_value(t, len(nperr), 0)
+	zero_tex_tbl: o3d.Textures
+	defer o3d.textures_destroy(&zero_tex_tbl)
+	zero_px := [4]u8{0, 0, 0, 0}
+	zero_tex := o3d.texture_add(&zero_tex_tbl, zero_px[:], 1, 1)
+	sc_b4: o3d.Scene
+	defer o3d.scene_destroy(&sc_b4)
+	sc_b4.camera = {position = {0, 4, 0.01}, target = {0, 0, 0}, orthographic = true, height = 4, near = 0.1, far = 20}
+	sc_b4.depth = true
+	append(&sc_b4.lights, o3d.Light{kind = .Directional, color = 1, intensity = 3, position = {2.5, 5, 0}, target = {0, 0, 0}, cast_shadow = true})
+	append(&sc_b4.lights, o3d.Light{kind = .Ambient, color = 1, intensity = 0.05})
+	floor_m := o3d.MATERIAL_DEFAULT
+	floor_m.color, floor_m.flags = {1, 1, 1}, {.Receive_Shadow}
+	append(&sc_b4.draws, o3d.Draw{o3d.plane(&geos, 6, 6), o3d.compose({0, 0, 0}, {-math.PI / 2, 0, 0}), floor_m})
+	b4_m := o3d.MATERIAL_DEFAULT
+	b4_m.shader = no_pos_id
+	b4_m.side = .Double
+	b4_m.flags = {.Cast_Shadow, .Alpha_Mask}
+	b4_m.color_map = zero_tex
+	b4_m.alpha_map = zero_tex
+	b4_m.opacity = 0
+	b4_m.alpha_cutoff = 0.5
+	append(&sc_b4.draws, o3d.Draw{o3d.box(&geos, 1.5, 0.2, 1.5), o3d.compose({0, 1.5, 0}), b4_m})
+	testing.expect_value(t, render(&g, &sc_b4, &geos, &shaders2, out_a, W, H, textures = &zero_tex_tbl), o3d.Error.None)
+	px_b4, _ := read(&g, out_a, W, H)
+	defer delete(px_b4)
+	d_b4, derr_b4 := read_depth(&g, depth(&g), W, H)
+	defer delete(d_b4)
+	testing.expect_value(t, derr_b4, o3d.Error.None)
+	testing.expectf(t, d_b4[H / 2 * W + W / 2] > 0, "GPU custom draw with Alpha_Mask+opacity=0 writes depth: %v", d_b4[H / 2 * W + W / 2])
+	shad_g := px_b4[(H / 2 * W + 18) * 4]
+	lit_g := px_b4[(H / 2 * W + 56) * 4]
+	testing.expectf(t, shad_g < 80 && lit_g > 120, "GPU custom draw with Alpha_Mask+opacity=0 casts shadow: shadowed=%d lit=%d", shad_g, lit_g)
+
+	// 6. Bug 5: sync_shaders keeps cached pipelines and mirrored generation when shaders == nil or generation == 0.
+	mirrored_gen := g.mirrored.shaders
+	pipe_count := len(g.shader_pipelines)
+	testing.expect(t, mirrored_gen != 0 && pipe_count > 0)
+	j_custom, j_nil, j_empty: Job
+	defer job_destroy(&g, &j_custom)
+	defer job_destroy(&g, &j_nil)
+	defer job_destroy(&g, &j_empty)
+	empty_shaders: o3d.Shaders
+	testing.expect_value(t, prepare(&g, &j_custom, &sc_new, &geos, &shaders2, W, H), o3d.Error.None)
+	testing.expect_value(t, prepare(&g, &j_nil, &sc_bad, &geos, nil, W, H), o3d.Error.None)
+	testing.expect_value(t, prepare(&g, &j_empty, &sc_bad, &geos, &empty_shaders, W, H), o3d.Error.None)
+	testing.expect_value(t, g.mirrored.shaders, mirrored_gen)
+	testing.expect_value(t, len(g.shader_pipelines), pipe_count)
+	gpu.begin(&rec)
+	testing.expect_value(t, record(&g, &j_custom, out_a, &rec), o3d.Error.None)
+	testing.expect_value(t, record(&g, &j_nil, out_b, &rec), o3d.Error.None)
+	testing.expect_value(t, record(&g, &j_empty, out_b, &rec), o3d.Error.None)
+	gpu.wait(g.device, gpu.submit(&rec))
 }

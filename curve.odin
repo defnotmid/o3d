@@ -41,7 +41,7 @@ import curves "deps:ocurves"
 // Shadows take the shape's outline (texels outside it are discarded). Each
 // frame each quad grows by half a pixel around its edges (in
 // `expand_draws`, for the view it is drawn in), so the edge pixels outside
-// the bounds are drawn. A ShaderMaterial on an exact shape draws the bare
+// the bounds are drawn. A custom material on an exact shape draws the bare
 // quad: `uv1` holds the shape coordinate (`curves`' units) for its own use.
 
 // A shape's curves kept in `Geometries` (made once, never freed) for any

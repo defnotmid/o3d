@@ -6,9 +6,10 @@ package o3d_demo
 import "core:fmt"
 import "core:os"
 import image "deps:oicut/image"
+import oplat "deps:oplat/gpu"
 
 import o3d ".."
-import gpu "../sdlgpu"
+import gpu "../oplatgpu"
 
 main :: proc() {
 	dir := os.args[1] if len(os.args) > 1 else "."
@@ -31,8 +32,10 @@ main :: proc() {
 	}
 	defer gpu.destroy(&g)
 	out := gpu.target(&g, W, H)
+	defer if out != 0 do oplat.texture_destroy(g.device, out)
 	gpu.render(&g, &scene, &geos, nil, out, W, H)
 	px, _ := gpu.read(&g, out, W, H)
+	defer delete(px)
 	save(dir, "gpu.png", px, W, H)
 }
 

@@ -44,17 +44,21 @@ Job_Slab :: struct {
 // resolved against live base pointers at `record()` time.
 @(private = "file")
 Prepared_Draw :: struct {
-	pipe:        gpu.Graphics_Pipeline,
-	vert_off:    u64,
-	skin_off:    u64,
-	draw_off:    u64,
-	mat_off:     u64,
-	frame_off:   u64,
-	index_off:   u64,
-	index_count: u32,
-	instances:   u32,
-	dyn:         bool,
-	has_skin:    bool,
+	pipe:              gpu.Graphics_Pipeline,
+	vert_off:          u64,
+	skin_off:          u64,
+	draw_off:          u64,
+	mat_off:           u64,
+	frame_off:         u64,
+	params_off:        u64,
+	params_opened_off: u64,
+	custom_tex_off:    u64,
+	index_off:         u64,
+	index_count:       u32,
+	instances:         u32,
+	dyn:               bool,
+	has_skin:          bool,
+	is_custom:         bool,
 }
 
 @(private = "file")
@@ -97,10 +101,10 @@ MAX_LIGHT_PATCHES :: 3 // Bloom_Bright + Focus_Half + Focus_Gather (or Motion_Ga
 // `g` before calling `destroy(g)`.
 //
 // `record` returns `.Not_Prepared` when `job` has not been prepared (or was
-// already recorded), when `Geometries` or `Textures` restarted a generation
-// (`mirrored != g.mirrored`), when shared targets were not allocated or are
-// smaller than the prepared frame (including `g.runs_target == 0` when
-// `job.reflect` is set), or when `out` or `rec` is nil/0. Preparing another
+// already recorded), when `Geometries`, `Textures` or `Shaders` restarted a
+// generation (`mirrored != g.mirrored`), when shared targets were not
+// allocated or are smaller than the prepared frame (including `g.runs_target == 0`
+// when `job.reflect` is set), or when `out` or `rec` is nil/0. Preparing another
 // job that grows shared pools or targets leaves earlier prepared jobs valid.
 // Reused frame after frame (`job_destroy` frees it).
 Job :: struct {
@@ -109,6 +113,7 @@ Job :: struct {
 	mirrored: struct {
 		geometry: o3d.Generation,
 		textures: o3d.Generation,
+		shaders:  o3d.Generation,
 	},
 	width, height: u32,
 
@@ -126,6 +131,8 @@ Job :: struct {
 	mirror_ids:      [dynamic]i32,
 	shadow_ids:      [dynamic]i32,
 	velocity_ids:    [dynamic]i32,
+	skinned_draws:   [dynamic]bool,
+	custom_tex_offs: [dynamic]u32,
 	order:           [dynamic]int,
 	mirror_order:    [dynamic]int,
 	depth_draws:     [dynamic]int,
@@ -250,6 +257,8 @@ job_destroy :: proc(g: ^GPU, job: ^Job) {
 	delete(job.mirror_ids)
 	delete(job.shadow_ids)
 	delete(job.velocity_ids)
+	delete(job.skinned_draws)
+	delete(job.custom_tex_offs)
 	delete(job.order)
 	delete(job.mirror_order)
 	delete(job.depth_draws)
@@ -279,6 +288,7 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 		return .Out_Of_Memory
 	}
 	sync_mirrors(g, geos, textures)
+	sync_shaders(g, shaders)
 
 	view, proj := o3d.camera_matrices(scene.camera, int(width), int(height))
 	active := o3d.expand_draws(&job.expanded, scene, geos, view, proj, int(width), int(height))
@@ -306,14 +316,16 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 
 	job.motion = o3d.motion_of(active)
 	job.depth = o3d.needs_depth(active) || job.motion
+	opened_cam: o3d.Camera
+	opened_view, opened_proj: o3d.Mat4
 	if job.depth {
 		if !ensure_depth(g, job, width, height) || !ensure_motion(g, job, width, height, job.motion, active.camera) {
 			return .Out_Of_Memory
 		}
 		o3d.depth_draws(active, geos, shaders, proj * view, &job.depth_draws, &job.expanded)
-		opened := o3d.opened_camera(active.camera) or_else active.camera
-		ov, op := o3d.camera_matrices(opened, int(width), int(height))
-		job.opened_view_proj = op * ov
+		opened_cam = o3d.opened_camera(active.camera) or_else active.camera
+		opened_view, opened_proj = o3d.camera_matrices(opened_cam, int(width), int(height))
+		job.opened_view_proj = opened_proj * opened_view
 	}
 
 	job.bloom, job.bloom_on = o3d.bloom_of(active.bloom, int(width), int(height))
@@ -350,19 +362,35 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 	o3d.table_grow_non_zero(&job.mirror_ids, nd)
 	o3d.table_grow_non_zero(&job.shadow_ids, nd)
 	o3d.table_grow_non_zero(&job.velocity_ids, nd)
+	o3d.table_grow_non_zero(&job.skinned_draws, nd)
 	o3d.table_grow_non_zero(&job.material_blocks, nd)
 
 	for &m, i in job.materials[:nd] {
 		job.program_ids[i], job.mirror_ids[i], job.shadow_ids[i], job.velocity_ids[i] = -1, -1, -1, -1
-		if m.shader != 0 {
-			continue
-		}
+		job.skinned_draws[i] = false
 		d := &active.draws[i]
 		geo, has_geo := o3d.geometry_get_any(geos, &job.expanded, d.geometry)
 		if !has_geo {
 			continue
 		}
 		skinned := d.geometry < o3d.DYNAMIC_GEO_BIT && geo.skinned && len(o3d.scene_draw_joints(active, i)) > 0
+		job.skinned_draws[i] = skinned
+		if m.shader != 0 {
+			op, has_op := o3d.scene_draw_opened_params(active, i)
+			if !o3d.shader_draw_valid(shaders, m.shader, m.params, len(active.param_bytes), op, has_op) {
+				continue
+			}
+			sh := o3d.shader_get(shaders, m.shader)
+			if !sh.has_position {
+				if ns > 0 {
+					job.shadow_ids[i] = o3d.program_get(&g.programs, o3d.depth_key(&m, skinned, false))
+				}
+				if job.depth {
+					job.velocity_ids[i] = o3d.program_get(&g.programs, o3d.depth_key(&m, skinned, true))
+				}
+			}
+			continue
+		}
 		if ns > 0 {
 			job.shadow_ids[i] = o3d.program_get(&g.programs, o3d.depth_key(&m, skinned, false))
 		}
@@ -379,15 +407,25 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 		}
 	}
 
-	o3d.frame_block(&job.camera_block, active.camera, active.camera.position, proj * view, int(width), int(height), lights[:nl], job.shadows[:ns], env, active.fog)
+	o3d.frame_block(&job.camera_block, active.camera, active.camera.position, proj * view, int(width), int(height), lights[:nl], job.shadows[:ns], env, active.fog, view, proj)
 	fill_frame_handles(g, job, &job.camera_block, env, ns, false)
+	if job.depth {
+		job.camera_block.opened_view = opened_view
+		job.camera_block.opened_proj = opened_proj
+		job.camera_block.opened_eye = {opened_cam.position.x, opened_cam.position.y, opened_cam.position.z, 0}
+	}
 	if reflect {
 		job.camera_block.reflect = {f32(mv.levels - 1), mv.focal, 0, 0}
 	}
 
+	shadow_frames: [o3d.MAX_SHADOWS]o3d.Frame_Block
+	for si in 0 ..< ns {
+		o3d.frame_block_shadow(&shadow_frames[si], job.shadows[si])
+	}
+
 	mirror_block: o3d.Frame_Block
 	if reflect {
-		o3d.frame_block(&mirror_block, active.camera, mv.eye, proj * mv.view, mv.width, mv.height, lights[:nl], job.shadows[:ns], env, active.fog)
+		o3d.frame_block(&mirror_block, active.camera, mv.eye, proj * mv.view, mv.width, mv.height, lights[:nl], job.shadows[:ns], env, active.fog, mv.view, proj)
 		fill_frame_handles(g, job, &mirror_block, env, ns, true)
 		mirror_block.clip_plane = mv.plane
 	}
@@ -411,7 +449,7 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 		}
 	}
 
-	if !pack_job_slab(g, job, active, geos, textures, width, height, ns, env, bg_tex, &mirror_block, &bg_block, &far_block, focus) {
+	if !pack_job_slab(g, job, active, geos, shaders, textures, width, height, ns, env, bg_tex, &shadow_frames, &mirror_block, &bg_block, &far_block, focus) {
 		return .Out_Of_Memory
 	}
 
@@ -425,8 +463,10 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 
 // Records `job` into caller-owned `rec`, resolves shared bases/targets, patches
 // external textures bound up to `record()`, renders to internal targets, and
-// copies `width x height` into `out`. Creates zero GPU resources. `rec` is
-// under GPU's recorder rule.
+// copies `width x height` into `out`. Creates zero GPU resources. Returns
+// `.Not_Prepared` when `job` was not prepared or already recorded, when
+// `Geometries`, `Textures` or `Shaders` restarted a generation, or when targets
+// or arguments are invalid. `rec` is under GPU's recorder rule.
 record :: proc(g: ^GPU, job: ^Job, out: gpu.Texture, rec: ^gpu.Recorder) -> o3d.Error {
 	recorders_resolve(g)
 	return record_into(g, job, out, rec, external = true)
@@ -985,7 +1025,7 @@ build_post_chain :: proc(job: ^Job, scene: ^o3d.Scene, width, height: u32, focus
 }
 
 @(private = "file")
-pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, textures: ^o3d.Textures, width, height: u32, ns: int, env: o3d.Shading_Environment, bg_tex: o3d.Texture_Id, mirror_frame: ^o3d.Frame_Block, bg_block: ^o3d.Background_Block, far_block: ^o3d.Far_Block, focus: o3d.Focus) -> bool {
+pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, shaders: ^o3d.Shaders, textures: ^o3d.Textures, width, height: u32, ns: int, env: o3d.Shading_Environment, bg_tex: o3d.Texture_Id, shadow_frames: ^[o3d.MAX_SHADOWS]o3d.Frame_Block, mirror_frame: ^o3d.Frame_Block, bg_block: ^o3d.Background_Block, far_block: ^o3d.Far_Block, focus: o3d.Focus) -> bool {
 	align16 :: proc "contextless" (v: u32) -> u32 {
 		return (v + 15) & ~u32(15)
 	}
@@ -998,6 +1038,22 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 	joints_sz := u32(len(job.joint_table) * size_of(o3d.Mat4))
 	rows_sz := u32(job.expanded.row_count * size_of(o3d.Instance_Row))
 	mats_sz := u32(len(scene.draws) * size_of(o3d.Material_Block))
+	params_sz := u32(len(scene.param_bytes))
+	shadow_frame_stride := align16(size_of(o3d.Frame_Block))
+	shadow_frames_sz := u32(ns) * shadow_frame_stride
+	custom_tex_sz: u32
+	for &m, i in job.materials[:len(scene.draws)] {
+		if m.shader == 0 {
+			continue
+		}
+		op, has_op := o3d.scene_draw_opened_params(scene, i)
+		if !o3d.shader_draw_valid(shaders, m.shader, m.params, len(scene.param_bytes), op, has_op) {
+			continue
+		}
+		sh := o3d.shader_get(shaders, m.shader)
+		nt := u32(max(len(sh.textures), 1))
+		custom_tex_sz += align16(nt * size_of(o3d.Gpu_Texture))
+	}
 	posts_sz := u32(len(job.post_blocks) * size_of(o3d.Post_Block))
 
 	shadow_draws_total := 0
@@ -1016,7 +1072,10 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 	off_joints := total; total += align16(joints_sz)
 	off_rows := total; total += align16(rows_sz)
 	off_mats := total; total += align16(mats_sz)
+	off_params := total; total += align16(params_sz)
+	off_custom_tex := total; total += custom_tex_sz
 	off_frame := total; total += align16(size_of(o3d.Frame_Block))
+	off_shadow_frames := total; total += shadow_frames_sz
 	off_mirror_frame := total; if job.reflect { total += align16(size_of(o3d.Frame_Block)) }
 	off_bg := total; if job.background != 0 { total += align16(size_of(o3d.Background_Block)) }
 	off_far := total; if job.depth { total += align16(size_of(o3d.Far_Block)) }
@@ -1064,9 +1123,15 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 	if mats_sz > 0 {
 		mem.copy(&cpu[off_mats], raw_data(job.material_blocks[:len(scene.draws)]), int(mats_sz))
 	}
+	if params_sz > 0 {
+		mem.copy(&cpu[off_params], raw_data(scene.param_bytes[:]), int(params_sz))
+	}
 
 	mem.copy(&cpu[off_frame], &job.camera_block, size_of(o3d.Frame_Block))
 	job.frame_off = off_frame
+	for si in 0 ..< ns {
+		mem.copy(&cpu[off_shadow_frames + u32(si) * shadow_frame_stride], &shadow_frames[si], size_of(o3d.Frame_Block))
+	}
 	if job.reflect {
 		mem.copy(&cpu[off_mirror_frame], mirror_frame, size_of(o3d.Frame_Block))
 		job.mirror_frame_off = off_mirror_frame
@@ -1090,21 +1155,41 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 		job.light_patches[k] += off_posts
 	}
 
-	// Record offsets for external texture handles so callers can bind externals
-	// up to `record()`.
+	// Pack per-draw custom texture tables and record offsets for external
+	// texture handles so callers can bind externals up to `record()`.
 	clear(&job.ext_patches)
-	if textures != nil {
-		for &m, i in job.materials[:len(scene.draws)] {
-			if m.shader != 0 {
-				continue
-			}
-			for tid, slot in o3d.material_map_ids(&m) {
-				if is_external(textures, tid) {
-					off := off_mats + u32(i) * size_of(o3d.Material_Block) + u32(offset_of(o3d.Material_Block, maps)) + u32(slot) * size_of(o3d.Gpu_Texture)
-					append(&job.ext_patches, External_Patch{offset = off, id = tid})
+	o3d.table_grow_non_zero(&job.custom_tex_offs, len(scene.draws))
+	tex_at := off_custom_tex
+	for &m, i in job.materials[:len(scene.draws)] {
+		if m.shader == 0 {
+			if textures != nil {
+				for tid, slot in o3d.material_map_ids(&m) {
+					if is_external(textures, tid) {
+						off := off_mats + u32(i) * size_of(o3d.Material_Block) + u32(offset_of(o3d.Material_Block, maps)) + u32(slot) * size_of(o3d.Gpu_Texture)
+						append(&job.ext_patches, External_Patch{offset = off, id = tid})
+					}
 				}
 			}
+			continue
 		}
+		op, has_op := o3d.scene_draw_opened_params(scene, i)
+		if !o3d.shader_draw_valid(shaders, m.shader, m.params, len(scene.param_bytes), op, has_op) {
+			continue
+		}
+		sh := o3d.shader_get(shaders, m.shader)
+		nt := max(len(sh.textures), 1)
+		job.custom_tex_offs[i] = tex_at
+		dst := ([^]o3d.Gpu_Texture)(&cpu[tex_at])
+		for slot in 0 ..< nt {
+			tid := m.shader_maps[slot] if slot < len(sh.textures) else o3d.Texture_Id(0)
+			dst[slot] = tex_handle(g, tid)
+			if tid != 0 && textures != nil && is_external(textures, tid) {
+				append(&job.ext_patches, External_Patch{offset = tex_at + u32(slot) * size_of(o3d.Gpu_Texture), id = tid})
+			}
+		}
+		tex_at += align16(u32(nt * size_of(o3d.Gpu_Texture)))
+	}
+	if textures != nil {
 		if is_external(textures, env.radiance) {
 			append(&job.ext_patches, External_Patch{offset = off_frame + u32(offset_of(o3d.Frame_Block, env_radiance)), id = env.radiance})
 			if job.reflect {
@@ -1130,7 +1215,17 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 	stride_db := align16(size_of(o3d.Draw_Block))
 	db_at := off_draws
 
-	emit_draw :: proc(job: ^Job, cpu: []u8, db_at: ^u32, stride: u32, di: int, geo_id: o3d.Geometry_Id, geo: o3d.Geometry, pipe: gpu.Graphics_Pipeline, frame_off: u32, block: ^o3d.Draw_Block) -> bool {
+	custom_params_offs :: #force_inline proc "contextless" (scene: ^o3d.Scene, sh: ^o3d.Shader, off_params: u32, di: int, m: ^o3d.Shading_Material) -> (p_off, po_off: u64) {
+		if sh.params_size == 0 {
+			return 0, 0
+		}
+		p_off = u64(off_params + m.params.offset)
+		op, has_op := o3d.scene_draw_opened_params(scene, di)
+		po_off = u64(off_params + op.offset) if has_op else p_off
+		return
+	}
+
+	emit_draw :: proc(job: ^Job, cpu: []u8, db_at: ^u32, stride: u32, di: int, geo_id: o3d.Geometry_Id, geo: o3d.Geometry, pipe: gpu.Graphics_Pipeline, frame_off: u32, block: ^o3d.Draw_Block, is_custom: bool, params_off, params_opened_off, custom_tex_off: u64) -> bool {
 		if pipe == 0 {
 			return false
 		}
@@ -1143,26 +1238,31 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 		db_at^ += stride
 
 		append(&job.draws, Prepared_Draw{
-			pipe        = pipe,
-			vert_off    = u64(geo.first_vertex) * size_of(o3d.Vertex),
-			skin_off    = u64(geo.first_skin) * size_of(o3d.Skin_Vertex) if !dyn && geo.skinned else 0,
-			draw_off    = draw_off,
-			mat_off     = u64(job.materials_off + u32(di) * size_of(o3d.Material_Block)),
-			frame_off   = u64(frame_off),
-			index_off   = u64(geo.first_index) * size_of(u32),
-			index_count = geo.index_count,
-			instances   = job.expanded.draw_rows[di].count,
-			dyn         = dyn,
-			has_skin    = !dyn && geo.skinned,
+			pipe              = pipe,
+			vert_off          = u64(geo.first_vertex) * size_of(o3d.Vertex),
+			skin_off          = u64(geo.first_skin) * size_of(o3d.Skin_Vertex) if !dyn && geo.skinned else 0,
+			draw_off          = draw_off,
+			mat_off           = u64(job.materials_off + u32(di) * size_of(o3d.Material_Block)),
+			frame_off         = u64(frame_off),
+			params_off        = params_off,
+			params_opened_off = params_opened_off,
+			custom_tex_off    = custom_tex_off,
+			index_off         = u64(geo.first_index) * size_of(u32),
+			index_count       = geo.index_count,
+			instances         = job.expanded.draw_rows[di].count,
+			dyn               = dyn,
+			has_skin          = !dyn && geo.skinned,
+			is_custom         = is_custom,
 		})
 		return true
 	}
 
 	for si in 0 ..< ns {
 		first := len(job.draws)
+		sf_off := off_shadow_frames + u32(si) * shadow_frame_stride
 		for di in job.casters[si] {
 			m := &job.materials[di]
-			if m.shader != 0 || o3d.alpha_masked_out(m) {
+			if o3d.alpha_masked_out(m) {
 				continue
 			}
 			d := &scene.draws[di]
@@ -1170,10 +1270,19 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 			if !has_geo {
 				continue
 			}
-			p := program_pipeline(g, job.shadow_ids[di], d.material.side, .Opaque, .Shadow)
 			db: o3d.Draw_Block = ---
 			o3d.draw_block(&db, job.shadows[si].view_proj, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di], job.expanded.draw_rows[di], d.material.projection == .Object)
-			emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db)
+			if m.shader != 0 {
+				sh := o3d.shader_get(shaders, m.shader)
+				if sh.has_position {
+					p := shader_pipeline(g, shaders, m.shader, .Shadow, job.skinned_draws[di], d.material.side, .Opaque, .Shadow)
+					p_off, po_off := custom_params_offs(scene, sh, off_params, di, m)
+					emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, sf_off, &db, true, p_off, po_off, u64(job.custom_tex_offs[di]))
+					continue
+				}
+			}
+			p := program_pipeline(g, job.shadow_ids[di], d.material.side, .Opaque, .Shadow)
+			emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, sf_off, &db, false, 0, 0, 0)
 		}
 		job.shadow_ranges[si] = {first, len(job.draws) - first}
 	}
@@ -1182,7 +1291,7 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 		first := len(job.draws)
 		for di in job.depth_draws {
 			m := &job.materials[di]
-			if m.shader != 0 || o3d.alpha_masked_out(m) {
+			if o3d.alpha_masked_out(m) {
 				continue
 			}
 			d := &scene.draws[di]
@@ -1190,13 +1299,22 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 			if !has_geo {
 				continue
 			}
-			p := program_pipeline(g, job.velocity_ids[di], d.material.side, .Opaque, .Velocity)
 			weights := o3d.scene_draw_morphs(scene, di)
 			db: o3d.Draw_Block = ---
 			o3d.draw_block(&db, job.camera_block.view_proj, geo, weights, job.joint_bases[di], job.expanded.draw_rows[di], d.material.projection == .Object)
 			opened_weights := o3d.scene_draw_opened_morphs(scene, di)
 			o3d.draw_block_opened(&db, job.opened_view_proj, geo, opened_weights if opened_weights != nil else weights)
-			emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db)
+			if m.shader != 0 {
+				sh := o3d.shader_get(shaders, m.shader)
+				if sh.has_position {
+					p := shader_pipeline(g, shaders, m.shader, .Velocity, job.skinned_draws[di], d.material.side, .Opaque, .Velocity)
+					p_off, po_off := custom_params_offs(scene, sh, off_params, di, m)
+					emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db, true, p_off, po_off, u64(job.custom_tex_offs[di]))
+					continue
+				}
+			}
+			p := program_pipeline(g, job.velocity_ids[di], d.material.side, .Opaque, .Velocity)
+			emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db, false, 0, 0, 0)
 		}
 		job.velocity_range = {first, len(job.draws) - first}
 	} else {
@@ -1206,20 +1324,30 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 	if job.reflect {
 		first := len(job.draws)
 		for di in job.mirror_order {
-			id := job.mirror_ids[di]
-			if id < 0 {
-				continue
-			}
-			targets := Targets.Mirror_No_Runs if g.programs.list[id].key.entry == .Sprite else Targets.Mirror
+			m := &job.materials[di]
 			d := &scene.draws[di]
 			geo, has_geo := o3d.geometry_get_any(geos, &job.expanded, d.geometry)
 			if !has_geo {
 				continue
 			}
-			p := program_pipeline(g, id, d.material.side, o3d.blend_of(&job.materials[di]), targets)
 			db: o3d.Draw_Block = ---
 			o3d.draw_block(&db, mirror_frame.view_proj, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di], job.expanded.draw_rows[di], d.material.projection == .Object)
-			emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_mirror_frame, &db)
+			if m.shader != 0 {
+				sh := o3d.shader_get(shaders, m.shader)
+				blend := o3d.blend_of(m)
+				db.instance.z = 0 if o3d.replaces(blend) else 1
+				p := shader_pipeline(g, shaders, m.shader, .Mirror, job.skinned_draws[di], d.material.side, blend, .Mirror)
+				p_off, po_off := custom_params_offs(scene, sh, off_params, di, m)
+				emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_mirror_frame, &db, true, p_off, po_off, u64(job.custom_tex_offs[di]))
+				continue
+			}
+			id := job.mirror_ids[di]
+			if id < 0 {
+				continue
+			}
+			targets := Targets.Mirror_No_Runs if g.programs.list[id].key.entry == .Sprite else Targets.Mirror
+			p := program_pipeline(g, id, d.material.side, o3d.blend_of(m), targets)
+			emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_mirror_frame, &db, false, 0, 0, 0)
 		}
 		job.mirror_range = {first, len(job.draws) - first}
 	} else {
@@ -1230,18 +1358,27 @@ pack_job_slab :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometri
 		first := len(job.draws)
 		job.snapshot_draws = 0
 		for di, oi in job.order {
-			if job.program_ids[di] < 0 {
-				continue
-			}
+			m := &job.materials[di]
 			d := &scene.draws[di]
 			geo, has_geo := o3d.geometry_get_any(geos, &job.expanded, d.geometry)
 			if !has_geo {
 				continue
 			}
-			p := program_pipeline(g, job.program_ids[di], d.material.side, o3d.blend_of(&job.materials[di]), .Light)
 			db: o3d.Draw_Block = ---
 			o3d.draw_block(&db, job.camera_block.view_proj, geo, o3d.scene_draw_morphs(scene, di), job.joint_bases[di], job.expanded.draw_rows[di], d.material.projection == .Object)
-			if emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db) && oi < job.snapshot {
+			ok := false
+			if m.shader != 0 {
+				sh := o3d.shader_get(shaders, m.shader)
+				blend := o3d.blend_of(m)
+				db.instance.z = 0 if o3d.replaces(blend) else 1
+				p := shader_pipeline(g, shaders, m.shader, .Main, job.skinned_draws[di], d.material.side, blend, .Light)
+				p_off, po_off := custom_params_offs(scene, sh, off_params, di, m)
+				ok = emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db, true, p_off, po_off, u64(job.custom_tex_offs[di]))
+			} else if job.program_ids[di] >= 0 {
+				p := program_pipeline(g, job.program_ids[di], d.material.side, o3d.blend_of(m), .Light)
+				ok = emit_draw(job, cpu, &db_at, stride_db, di, d.geometry, geo, p, off_frame, &db, false, 0, 0, 0)
+			}
+			if ok && oi < job.snapshot {
 				job.snapshot_draws += 1
 			}
 		}
@@ -1274,6 +1411,9 @@ fill_frame_handles :: proc "contextless" (g: ^GPU, job: ^Job, out: ^o3d.Frame_Bl
 	out.env_irradiance = tex_handle(g, env.irradiance)
 	for i in 0 ..< shadows {
 		out.shadow_maps[i] = o3d.Gpu_Texture(job.shadow_maps[i])
+	}
+	for i in shadows ..< o3d.MAX_SHADOWS {
+		out.shadow_maps[i] = o3d.Gpu_Texture(g.dummy_white)
 	}
 	out.scene_depth = o3d.Gpu_Texture(job.depth_map) if job.depth else 0
 	if !mirrored && job.snapshot < len(job.order) {
@@ -1336,16 +1476,19 @@ emit_prepared_draws :: #force_inline proc(job: ^Job, rec: ^gpu.Recorder, draws: 
 		}
 		skin_ptr := u64(b.skin + gpu.Gpu_Ptr(dr.skin_off)) if dr.has_skin && b.skin != 0 else 0
 		push := o3d.Push {
-			verts    = u64(v_base + gpu.Gpu_Ptr(dr.vert_off)),
-			skin     = skin_ptr,
-			deltas   = u64(b.deltas),
-			joints   = joints_ptr,
-			rows     = rows_ptr,
-			draw     = u64(b.slab + gpu.Gpu_Ptr(dr.draw_off)),
-			material = u64(b.slab + gpu.Gpu_Ptr(dr.mat_off)),
-			frame    = u64(b.slab + gpu.Gpu_Ptr(dr.frame_off)),
-			sprites  = sprites_ptr,
-			words    = u64(b.words),
+			verts           = u64(v_base + gpu.Gpu_Ptr(dr.vert_off)),
+			skin            = skin_ptr,
+			deltas          = u64(b.deltas),
+			joints          = joints_ptr,
+			rows            = rows_ptr,
+			draw            = u64(b.slab + gpu.Gpu_Ptr(dr.draw_off)),
+			material        = 0 if dr.is_custom else u64(b.slab + gpu.Gpu_Ptr(dr.mat_off)),
+			frame           = u64(b.slab + gpu.Gpu_Ptr(dr.frame_off)),
+			sprites         = sprites_ptr,
+			words           = u64(b.words),
+			params          = u64(b.slab + gpu.Gpu_Ptr(dr.params_off)) if dr.is_custom else 0,
+			params_opened   = u64(b.slab + gpu.Gpu_Ptr(dr.params_opened_off)) if dr.is_custom else 0,
+			custom_textures = u64(b.slab + gpu.Gpu_Ptr(dr.custom_tex_off)) if dr.is_custom else 0,
 		}
 		gpu.draw_indexed(rec, dr.pipe, &push, i_base + gpu.Gpu_Ptr(dr.index_off), .U32, dr.index_count, dr.instances)
 	}

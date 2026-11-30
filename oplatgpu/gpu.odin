@@ -145,12 +145,18 @@ Use :: struct {
 	recs:  [dynamic]Rec_Ref,
 }
 
-// A replaced GPU slab or texture (plus optional views destroyed before it)
-// held until all uses in `use` finish.
+@(private)
+Shader_Pipelines :: struct {
+	variants: [o3d.Shader_Pass][2]Program_Pipelines,
+}
+
+// A replaced GPU slab, texture, or pipeline (plus optional views destroyed
+// before a texture) held until all uses in `use` finish.
 @(private)
 Retired :: struct {
 	slab:  gpu.Slab,
 	tex:   gpu.Texture,
+	pipe:  gpu.Graphics_Pipeline,
 	views: [o3d.MAX_MIPS]gpu.Texture,
 	use:   Use,
 }
@@ -187,9 +193,10 @@ GPU :: struct {
 	readback_gpu:       gpu.Gpu_Ptr,
 	readback_capacity:  u32,
 
-	// Push-mode o3d shader variants and fullscreen passes.
+	// Push-mode o3d shader variants, custom shader pipelines, and fullscreen passes.
 	programs:          o3d.Programs,
 	program_pipelines: [dynamic]Program_Pipelines,
+	shader_pipelines:  [dynamic]Shader_Pipelines,
 	bg_pipeline:       gpu.Graphics_Pipeline,
 	depth_pipeline:    gpu.Graphics_Pipeline,
 	velocity_far_pipe: gpu.Graphics_Pipeline,
@@ -202,10 +209,11 @@ GPU :: struct {
 	dummy_array: gpu.Texture,
 	dummy_white: gpu.Texture,
 
-	// Mirror of Geometries' static arrays and Textures' images/externals.
+	// Mirror of Geometries' static arrays, Textures' images/externals, and Shaders.
 	mirrored: struct {
 		geometry: o3d.Generation,
 		textures: o3d.Generation,
+		shaders:  o3d.Generation,
 	},
 	pools:     [Pool]Pool_Slab,
 	textures:  [dynamic]gpu.Texture,
@@ -252,7 +260,7 @@ init :: proc(g: ^GPU, device: ^gpu.Device = nil, debug := false) -> (err: o3d.Er
 		return .Device
 	}
 
-	g.programs = {push = true, formats = {SHADER_FORMAT}}
+	g.programs = {formats = {SHADER_FORMAT}}
 	pass_shaders: [o3d.Pass][2]gpu.Shader
 	for pass in o3d.Pass {
 		x := o3d.pass_get(&g.programs, pass)
@@ -368,10 +376,20 @@ destroy :: proc(g: ^GPU) {
 			if r.slab != 0 {
 				gpu.slab_destroy(g.device, r.slab)
 			}
+			if r.pipe != 0 {
+				gpu.pipeline_destroy(g.device, r.pipe)
+			}
 			delete(r.use.recs)
 		}
 		for &pp in g.program_pipelines {
 			release_program(g.device, &pp)
+		}
+		for &sp in g.shader_pipelines {
+			for &by_geom in sp.variants {
+				for &pp in by_geom {
+					release_program(g.device, &pp)
+				}
+			}
 		}
 		for pass in o3d.Pass {
 			if p := g.post_pipelines[pass]; p != 0 {
@@ -415,6 +433,7 @@ destroy :: proc(g: ^GPU) {
 	delete(g.retired)
 	delete(g.upload_tex_scratch)
 	delete(g.program_pipelines)
+	delete(g.shader_pipelines)
 	delete(g.textures)
 	delete(g.externals)
 	o3d.programs_destroy(&g.programs)
@@ -575,7 +594,19 @@ retire_texture :: proc(g: ^GPU, tex: gpu.Texture, u: ^Use, views: []gpu.Texture 
 	append(&g.retired, r)
 }
 
-// Destroys retired GPU slabs and textures whose uses have all finished.
+@(private)
+retire_pipeline :: proc(g: ^GPU, pipe: gpu.Graphics_Pipeline, u: ^Use) {
+	if pipe == 0 || g.device == nil {
+		return
+	}
+	if use_done(g, u) {
+		gpu.pipeline_destroy(g.device, pipe)
+		return
+	}
+	append(&g.retired, Retired{pipe = pipe, use = use_clone(u)})
+}
+
+// Destroys retired GPU slabs, textures, and pipelines whose uses have all finished.
 @(private)
 sweep_retired :: proc(g: ^GPU) {
 	if g.device == nil {
@@ -599,6 +630,9 @@ sweep_retired :: proc(g: ^GPU) {
 		}
 		if r.slab != 0 {
 			gpu.slab_destroy(g.device, r.slab)
+		}
+		if r.pipe != 0 {
+			gpu.pipeline_destroy(g.device, r.pipe)
 		}
 		delete(r.use.recs)
 		unordered_remove(&g.retired, i)
@@ -849,6 +883,66 @@ program_pipeline :: proc(g: ^GPU, id: i32, side: o3d.Side, blend: o3d.Blend, tar
 		}
 		pp.vert = module_shader(x.pipeline.vertex)
 		pp.frag = module_shader(x.pipeline.fragment)
+		pp.failed = !has_shader(pp.vert) || !has_shader(pp.frag)
+	}
+	if pp.failed {
+		return 0
+	}
+	p := &pp.pipelines[targets][side][blend]
+	if p^ == 0 {
+		desc := program_pipeline_desc(pp, side, blend, targets)
+		made, err := gpu.pipeline_create(g.device, desc)
+		if err != .None {
+			return 0
+		}
+		p^ = made
+	}
+	return p^
+}
+
+// Retires cached custom-shader pipelines when `shaders` generation resets.
+@(private)
+sync_shaders :: proc(g: ^GPU, shaders: ^o3d.Shaders) {
+	if shaders == nil || shaders.generation == 0 || shaders.generation == g.mirrored.shaders {
+		return
+	}
+	for &sp in g.shader_pipelines {
+		for &by_geom in sp.variants {
+			for &pp in by_geom {
+				for &by_targets in pp.pipelines {
+					for &by_side in by_targets {
+						for p in by_side {
+							retire_pipeline(g, p, &g.use)
+						}
+					}
+				}
+			}
+		}
+	}
+	clear(&g.shader_pipelines)
+	g.mirrored.shaders = shaders.generation
+}
+
+// Looks up or lazily compiles the graphics pipeline for custom shader `id`.
+@(private)
+shader_pipeline :: proc(g: ^GPU, shaders: ^o3d.Shaders, id: o3d.Shader_Id, pass: o3d.Shader_Pass, skinned: bool, side: o3d.Side, blend: o3d.Blend, targets: Targets) -> gpu.Graphics_Pipeline {
+	sh := o3d.shader_get(shaders, id)
+	if sh == nil {
+		return 0
+	}
+	if int(id) > len(g.shader_pipelines) {
+		resize(&g.shader_pipelines, int(id))
+	}
+	pp := &g.shader_pipelines[id - 1].variants[pass][int(skinned)]
+	if !pp.made {
+		pp.made = true
+		pl := sh.pipelines[pass][int(skinned)]
+		if pl == nil {
+			pp.failed = true
+			return 0
+		}
+		pp.vert = module_shader(pl.vertex)
+		pp.frag = module_shader(pl.fragment)
 		pp.failed = !has_shader(pp.vert) || !has_shader(pp.frag)
 	}
 	if pp.failed {

@@ -12,9 +12,9 @@ import "core:math/linalg"
 // light's direct light by `shadow_factor`.
 // Casters are drawn with the side opposite their material's (three.js's
 // default shadowSide), which keeps closed meshes from shadowing their own
-// lit faces, and with their plain geometry (a ShaderMaterial's vertex
-// shader is not run, as three.js's depth material does not). ShaderMaterials
-// do not receive shadows.
+// lit faces, and with their geometry (a custom material uses its `position`
+// hook when present, else plain geometry). Custom materials receive shadows
+// via `shadow_at`.
 //
 // Both renderers draw the map with the same program (depth at texel
 // centres, nearest wins) and filter it with the same `shadow_factor`
@@ -51,7 +51,11 @@ SHADOW_FAR :: 500
 // w 0, a directional light's; its position, w 1, a spot light's).
 Shadow :: struct {
 	light:             int,
+	view:              Mat4,
+	proj:              Mat4,
 	view_proj:         Mat4,
+	eye:               Vec3,
+	orthographic:      bool,
 	size:              int,
 	bias, normal_bias: f32,
 	from:              Vec4,
@@ -66,26 +70,32 @@ make_light_shadow :: proc "contextless" (l: Light, index: int) -> (sh: Shadow) {
 	s := l.shadow
 	near := s.near if s.near > 0 else SHADOW_NEAR
 	view := look_at(l.position, l.target)
-	vp: Mat4
+	proj, vp: Mat4
 	from := Vec4{l.position.x, l.position.y, l.position.z, 1}
 	if l.kind == .Spot {
 		angle := clamp(l.angle if l.angle > 0 else math.PI / 3, 1e-3, math.PI * 0.499)
 		fov := 2 * angle * math.DEG_PER_RAD
 		far_def := l.distance if l.distance > near else max(SHADOW_FAR, near * 2)
 		far := s.far if s.far > near else far_def
-		vp = perspective(fov, 1, near, far) * view
+		proj = perspective(fov, 1, near, far)
+		vp = proj * view
 	} else {
 		far := s.far if s.far > near else max(SHADOW_FAR, near * 2)
-		vp = orthographic(s.height if s.height > 0 else SHADOW_HEIGHT, 1, near, far) * view
+		proj = orthographic(s.height if s.height > 0 else SHADOW_HEIGHT, 1, near, far)
+		vp = proj * view
 		from.xyz, from.w = Row_Mat4(view)[2].xyz, 0
 	}
 	return {
-		light       = index,
-		view_proj   = vp,
-		size        = s.map_size if s.map_size > 0 else SHADOW_MAP_SIZE,
-		bias        = s.bias,
-		normal_bias = s.normal_bias,
-		from        = from,
+		light        = index,
+		view         = view,
+		proj         = proj,
+		view_proj    = vp,
+		eye          = l.position,
+		orthographic = l.kind != .Spot,
+		size         = s.map_size if s.map_size > 0 else SHADOW_MAP_SIZE,
+		bias         = s.bias,
+		normal_bias  = s.normal_bias,
+		from         = from,
 	}
 }
 
@@ -135,7 +145,7 @@ box_meet :: #force_inline proc "contextless" (a, b: Box) -> Box {
 // Its size is rounded up to a step (SHADOW_FIT_STEPS) and its corner kept
 // on the texel grid, so its texels hold still while the camera moves
 // within a step. Receivers are the draws with `.Receive_Shadow`, the shadow
-// catchers and the ShaderMaterials that read the shadow (`shadowAt`);
+// catchers and the custom materials that read shadows (`shadow_at`);
 // bounds are the draws' spheres (`draw_sphere`).
 @(private = "file")
 fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_views: []Mat4, shadows: []Shadow, fitted: []bool, exp: ^Expanded_Draws) {
@@ -168,8 +178,12 @@ fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_vie
 	for m, i in scene_materials(scene) {
 		receives := m.flags & {.Receive_Shadow, .Shadow_Only} != {}
 		if m.shader != 0 {
+			op, has_op := scene_draw_opened_params(scene, i)
+			if !shader_draw_valid(shaders, m.shader, m.params, len(scene.param_bytes), op, has_op) {
+				continue
+			}
 			s := shader_get(shaders, m.shader)
-			receives = s != nil && s.shadow_channel >= 0
+			receives = s.reads_shadow
 		}
 		casts := .Cast_Shadow in m.flags
 		if !receives && !casts {
@@ -228,7 +242,11 @@ fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_vie
 			0, 0, 1 / (far - near), far / (far - near),
 			0, 0, 0, 1,
 		}
+		sh.view = turns[k]
+		sh.proj = proj
 		sh.view_proj = proj * turns[k]
+		sh.eye = {}
+		sh.orthographic = true
 	}
 }
 
@@ -238,8 +256,14 @@ fit_shadows :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, all_vie
 shadow_casters :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, sh: ^Shadow, order: ^[dynamic]int, exp: ^Expanded_Draws) {
 	clear(order)
 	for m, i in scene_materials(scene) {
-		if .Cast_Shadow not_in m.flags || (m.shader != 0 && shader_get(shaders, m.shader) == nil) {
+		if .Cast_Shadow not_in m.flags {
 			continue
+		}
+		if m.shader != 0 {
+			op, has_op := scene_draw_opened_params(scene, i)
+			if !shader_draw_valid(shaders, m.shader, m.params, len(scene.param_bytes), op, has_op) {
+				continue
+			}
 		}
 		if draw_seen(exp.bounds[i], sh.view_proj) {
 			append(order, i)
@@ -248,13 +272,19 @@ shadow_casters :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, sh: 
 }
 
 // The draws a frame's depth (`Scene.depth`) holds: the opaque ones that can
-// be seen (blended ones let what is behind show; ShaderMaterials with their
-// plain geometry, as shadows draw them).
+// be seen (blended ones let what is behind show; custom materials with their
+// position hook when present, else plain geometry).
 depth_draws :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view_proj: Mat4, order: ^[dynamic]int, exp: ^Expanded_Draws) {
 	clear(order)
 	for m, i in scene_materials(scene) {
-		if blended(m) || (m.shader != 0 && shader_get(shaders, m.shader) == nil) {
+		if blended(m) {
 			continue
+		}
+		if m.shader != 0 {
+			op, has_op := scene_draw_opened_params(scene, i)
+			if !shader_draw_valid(shaders, m.shader, m.params, len(scene.param_bytes), op, has_op) {
+				continue
+			}
 		}
 		if draw_seen(exp.bounds[i], view_proj) {
 			append(order, i)

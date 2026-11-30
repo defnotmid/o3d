@@ -9,8 +9,8 @@ import "deps:oksl"
 // Phase 3 of the software renderer: each band clears its rows, lays the
 // background into its samples (its pass program, as the GPU draws it
 // first), rasterizes its triangles in drawing order in 2x2 quads, each
-// draw's quads shaded by its program (a variant of shaders/o3d.frag, or a
-// ShaderMaterial's), into its samples' light (half floats, premultiplied by
+// draw's quads shaded by its program (a variant of shaders/push/o3d.frag, or
+// a custom material's), into its samples' light (half floats, premultiplied by
 // coverage, blended there, as the GPU's frame), and resolves its pixels:
 // the 4 samples averaged into the frame's light, which post.odin's passes
 // then tone map and encode.
@@ -212,8 +212,8 @@ draw_depth_quads :: proc(job: ^Frame_Job, w: ^Worker, refs: []Tri_Ref, y0, y1: i
 }
 
 // A batch of one draw's quads in a depth pass: o3d's depth variant, or a
-// ShaderMaterial's depth stage in the frame's; where it is nearer, its
-// depth, and with motion blur its velocity and nearness.
+// A draw's depth stage in the frame's; where it is nearer, its depth,
+// and with motion blur its velocity and nearness.
 @(private = "file")
 flush_depth_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
 	s := job.s
@@ -230,25 +230,35 @@ flush_depth_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
 	}
 	table_grow_non_zero(&q.shaded, nq)
 	targets := [3][][4]f32{q.targets[0][:], q.targets[1][:] if moving else nil, q.targets[2][:] if moving else nil}
+	program: ^oksl.Program
+	nf: int
+	keep: ^Corner_Floats
+	if m.shader != 0 {
+		sh := shader_get(job.shaders, m.shader)
+		if sh.has_position {
+			pass: Shader_Pass = .Velocity if job.own_side else .Shadow
+			pl := sh.pipelines[pass][int(s.skinned_draws[draw])]
+			program, nf, keep = &pl.fragment.program, sh.varying_floats[pass], &sh.corners[pass]
+		} else {
+			x := &s.programs.list[job.programs[draw]]
+			program, nf, keep = &x.pipeline.fragment.program, x.pipeline.vertex.varying_floats, &x.corners
+		}
+	} else {
+		x := &s.programs.list[job.programs[draw]]
+		program, nf, keep = &x.pipeline.fragment.program, x.pipeline.vertex.varying_floats, &x.corners
+	}
+	quad_values(s, q, nf, keep)
 	quads := oksl.Fragment_Quads {
 		count        = nq,
 		origin       = q.origin[:],
 		front_facing = q.facing[:],
 		helpers      = q.helpers[:],
+		varyings     = q.values[:],
 		depth        = q.depths[:],
 	}
-	if job.own_side && m.shader != 0 {
-		sh := shader_get(job.shaders, m.shader)
-		quad_values(s, q, sh.depth.vertex.varying_floats, &sh.depth_corners)
-		quads.varyings, quads.depth = q.values[:], q.depths[:]
-		oksl.run_fragment(&sh.depth.fragment.program, block(job.depth_blocks, draw, .Fragment), quads, targets[:], q.shaded[:], &w.vm)
-	} else {
-		x := &s.programs.list[job.programs[draw]]
-		quad_values(s, q, x.pipeline.vertex.varying_floats, &x.corners)
-		quads.varyings, quads.depth = q.values[:], q.depths[:]
-		run := push_run(job, draw, nil, nil, nil)
-		oksl.run_fragment(&x.pipeline.fragment.program, mem.ptr_to_bytes(&run.push), quads, targets[:], q.shaded[:], &w.vm, push_options(s, &run))
-	}
+	run: Push_Run
+	push_run(&run, job, draw, nil, nil, nil)
+	oksl.run_fragment(program, mem.ptr_to_bytes(&run.push), quads, targets[:], q.shaded[:], &w.vm, push_options(s, &run))
 	smap := job.depth_target
 	for qi in 0 ..< nq {
 		for l in q.shaded[qi] {
@@ -324,7 +334,7 @@ quad_coverage :: #force_inline proc "contextless" (t: Tri, qx, qy, width, y1: in
 	return
 }
 
-// A run of one ShaderMaterial draw's triangles from `refs` (at least the
+// A run of one draw's triangles from `refs` (at least the
 // first): their quads in the band shaded by the fragment program in one
 // batch, then written in triangle order. Returns how many it took.
 @(private = "file")
@@ -369,9 +379,10 @@ draw_quads :: #force_no_inline proc(job: ^Frame_Job, w: ^Worker, refs: []Tri_Ref
 	return taken
 }
 
-// A batch of one draw's quads shaded: a ShaderMaterial's fragment program
-// (its colour straight, premultiplied here as the GPU's SRC_ALPHA blend
-// does) or o3d's variant's (light premultiplied by its coverage, and the
+// Shades the accumulated 2x2 quads of `draw` through its fragment program
+// (a custom shader's or o3d's variant) and blends their covered samples
+// into the band's rows (`write_samples`: each fragment's sample mask
+// masks its coverage, and particles blend `ALPHA_FACTOR` on top of the
 // samples an exact shape covers).
 @(private = "file")
 flush_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
@@ -383,15 +394,18 @@ flush_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
 		return
 	}
 	m := &s.materials[draw]
-	straight := m.shader != 0
-	sh: ^Shader
+	blend := blend_of(m)
 	x: ^Program
 	program: ^oksl.Program
 	nf: int
 	keep: ^Corner_Floats
-	if straight {
-		sh = shader_get(job.shaders, m.shader)
-		program, nf, keep = &sh.pipeline.fragment.program, sh.varying_floats, &sh.corners
+	db: Draw_Block
+	if m.shader != 0 {
+		sh := shader_get(job.shaders, m.shader)
+		pass := Shader_Pass.Mirror if job.mirrored else Shader_Pass.Main
+		pl := sh.pipelines[pass][int(s.skinned_draws[draw])]
+		program, nf, keep = &pl.fragment.program, sh.varying_floats[pass], &sh.corners[pass]
+		db.instance.z = 0 if replaces(blend) else 1
 	} else {
 		x = &s.programs.list[job.programs[draw]]
 		program, nf, keep = &x.pipeline.fragment.program, x.pipeline.vertex.varying_floats, &x.corners
@@ -410,38 +424,26 @@ flush_quads :: proc(job: ^Frame_Job, w: ^Worker, draw: int) {
 		varyings     = q.values[:],
 		depth        = q.depths[:],
 	}
-	if straight {
-		images := shader_maps(job, sh, m, &w.levels)
-		targets := [1][][4]f32{q.targets[0][:]}
-		oksl.run_fragment(program, block(job.blocks, draw, .Fragment), quads, targets[:], q.shaded[:], &w.vm, {channel_images = images[:]}, q.masks[:])
-	} else {
-		run := push_run(job, draw, nil, nil, nil)
-		// The light, and in the mirror's pass the run (o3d.frag's o_run).
-		targets := [2][][4]f32{q.targets[0][:], q.targets[1][:] if job.runs != nil else nil}
-		oksl.run_fragment(program, mem.ptr_to_bytes(&run.push), quads, targets[:], q.shaded[:], &w.vm, push_options(s, &run), q.masks[:])
-	}
-	blend := blend_of(m)
-	// The mirror's runs: o3d's draws but particles (as the GPU's targets).
-	runs := job.runs != nil && !straight && x.key.entry != .Sprite
+	run: Push_Run
+	push_run(&run, job, draw, nil, nil, &db if m.shader != 0 else nil)
+	// The light, and in the mirror's pass the run (o_run).
+	targets := [2][][4]f32{q.targets[0][:], q.targets[1][:] if job.runs != nil else nil}
+	oksl.run_fragment(program, mem.ptr_to_bytes(&run.push), quads, targets[:], q.shaded[:], &w.vm, push_options(s, &run), q.masks[:])
+	// The mirror's runs: o3d's draws (including custom materials) but not particles.
+	runs := job.runs != nil && (m.shader != 0 || x.key.entry != .Sprite)
 	for qi in 0 ..< nq {
 		ref := q.tri[qi]
 		t := s.chunks[ref.chunk].tris[ref.tri]
 		dz := depth_plane(t, edge(t.p[0].xy, t.p[1].xy, t.p[2].xy))
 		for l in q.shaded[qi] {
-			x, y := int(q.origin[qi].x) + l & 1, int(q.origin[qi].y) + l >> 1
+			px, py := int(q.origin[qi].x) + l & 1, int(q.origin[qi].y) + l >> 1
 			j := qi * 4 + l
 			covered := q.covered[qi][l] & transmute(Sample_Mask)u8(q.masks[j] & 0xF)
-			c := q.targets[0][j]
-			light := c
-			if straight {
-				a := clamp(c.a, 0, 1)
-				k: f32 = 1 if replaces(blend) else a
-				light = {c.r * k, c.g * k, c.b * k, a}
-			}
+			light := q.targets[0][j]
 			if runs {
-				write_samples(s, width, dz, x, y, covered, light, blend, job.runs, q.targets[1][j].xy, true)
+				write_samples(s, width, dz, px, py, covered, light, blend, job.runs, q.targets[1][j].xy, true)
 			} else {
-				write_samples(s, width, dz, x, y, covered, light, blend, nil, {}, false)
+				write_samples(s, width, dz, px, py, covered, light, blend, nil, {}, false)
 			}
 		}
 	}
@@ -494,28 +496,6 @@ texture_image :: proc "contextless" (s: ^Software, t: ^Textures, id: Texture_Id,
 		im.format, im.pixels = .Rgba8, slice.to_bytes(t.texels[tex.first_texel:][:w * h])
 	}
 	return im, true
-}
-
-// A ShaderMaterial draw's channels as bound images: its textures repeating
-// (white without one), and `shadowAt`'s shadow map nearest; their levels in
-// `levels` (the worker's).
-@(private = "file")
-shader_maps :: proc(job: ^Frame_Job, sh: ^Shader, m: ^Shading_Material, levels: ^[oksl.SAMPLER_COUNT]Image_Levels) -> (images: [SHADER_MAPS]oksl.Channel_Image) {
-	s := job.s
-	for id, c in m.shader_maps {
-		if c == int(sh.shadow_channel) {
-			if n := job.shadows[0].size; job.shadow_count > 0 && len(s.shadow_maps[0]) == n * n {
-				images[c] = oksl.channel_image(s.shadow_maps[0], n, n)
-			}
-			continue
-		}
-		bound: bool
-		images[c], bound = texture_image(s, job.textures, id, {.Repeat, .Repeat}, &levels[c])
-		if !bound {
-			images[c] = white_image()
-		}
-	}
-	return
 }
 
 @(private = "file")
@@ -785,6 +765,9 @@ frame_handles :: proc "contextless" (s: ^Software, out: ^Frame_Block, env: Shadi
 	for i in 0 ..< shadows {
 		out.shadow_maps[i] = table_frame(s, Table_Frame(int(Table_Frame.Shadow0) + i))
 	}
+	for i in shadows ..< MAX_SHADOWS {
+		out.shadow_maps[i] = TEXTURE_WHITE
+	}
 	out.scene_depth = table_frame(s, .Depth)
 	if !mirrored {
 		out.snapshot = Gpu_Texture_Array(table_frame(s, .Snapshot))
@@ -804,37 +787,56 @@ span_base :: #force_inline proc "contextless" (k: int) -> u64 {
 	return u64(k + 1) << 40
 }
 
+@(rodata, private = "file")
+EMPTY_PARAMS := [4]u32{0, 0, 0, 0}
+
 // A draw's push block and the memory its addresses point into: its
 // geometry's vertices from its first (`verts`, `skin`: the vertex stage's),
 // its Draw_Block (`db`: the vertex stage's), its Material_Block, the pass's
-// Frame_Block, and the frame's tables.
+// Frame_Block, the frame's tables, and any custom shader's params/textures.
 @(private)
 Push_Run :: struct {
-	push:  Push,
-	spans: [PUSH_SPANS]oksl.Gpu_Span,
+	push:            Push,
+	spans:           [PUSH_SPANS]oksl.Gpu_Span,
+	custom_textures: [SHADER_MAPS]Gpu_Texture,
 }
 
 @(private)
-push_run :: proc "contextless" (job: ^Frame_Job, draw: int, verts: []Vertex, skin: []Skin_Vertex, db: ^Draw_Block) -> (r: Push_Run) {
+push_run :: proc "contextless" (r: ^Push_Run, job: ^Frame_Job, draw: int, verts: []Vertex, skin: []Skin_Vertex, db: ^Draw_Block) {
 	s := job.s
+	m := &s.materials[draw]
 	memory := [PUSH_SPANS][]u8 {
-		slice.to_bytes(verts),
-		slice.to_bytes(skin),
-		slice.to_bytes(job.geos.morph_deltas[:]),
-		slice.to_bytes(s.joint_table[:]),
-		slice.to_bytes(s.expanded.rows[:]),
-		mem.ptr_to_bytes(db) if db != nil else nil,
-		slice.to_bytes(s.material_blocks[draw:][:1]),
-		mem.ptr_to_bytes(job.frame_block),
-		slice.to_bytes(s.expanded.sprite_rows[:]),
-		slice.to_bytes(job.geos.curve_words[:]),
+		0 = slice.to_bytes(verts),
+		1 = slice.to_bytes(skin),
+		2 = slice.to_bytes(job.geos.morph_deltas[:]),
+		3 = slice.to_bytes(s.joint_table[:]),
+		4 = slice.to_bytes(s.expanded.rows[:]),
+		5 = mem.ptr_to_bytes(db) if db != nil else nil,
+		6 = slice.to_bytes(s.material_blocks[draw:][:1]) if m.shader == 0 else nil,
+		7 = mem.ptr_to_bytes(job.frame_block),
+		8 = slice.to_bytes(s.expanded.sprite_rows[:]),
+		9 = slice.to_bytes(job.geos.curve_words[:]),
+	}
+	if m.shader != 0 {
+		sh := shader_get(job.shaders, m.shader)
+		param_slice := slice.to_bytes(s.param_data[:])
+		pbytes := param_slice[m.params.offset:][:m.params.size] if sh.params_size > 0 else slice.to_bytes(EMPTY_PARAMS[:])
+		op, has_op := scene_draw_opened_params(job.scene, draw)
+		pobytes := param_slice[op.offset:][:op.size] if (sh.params_size > 0 && has_op) else pbytes
+		nt := max(len(sh.textures), 1)
+		for slot in 0 ..< nt {
+			id := m.shader_maps[slot] if slot < len(sh.textures) else Texture_Id(0)
+			r.custom_textures[slot] = texture_handle(s, id)
+		}
+		memory[10] = pbytes
+		memory[11] = pobytes
+		memory[12] = slice.to_bytes(r.custom_textures[:nt])
 	}
 	addresses := (^[PUSH_SPANS]u64)(&r.push)
 	for b, k in memory {
 		r.spans[k] = {span_base(k), b}
 		addresses[k] = span_base(k) if len(b) > 0 else 0
 	}
-	return
 }
 
 // oksl's options for a push-block run: its memory, the frame's texture

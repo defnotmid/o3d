@@ -1,5 +1,6 @@
 package o3d
 
+import "core:mem"
 import "core:strings"
 import "deps:oksl"
 import "core:testing"
@@ -105,9 +106,16 @@ shade_fragment :: proc(p: ^Programs, m: ^Shading_Material, lights: []Shading_Lig
 	x := &p.list[id]
 	mb := material_block(m)
 	fb: Frame_Block
-	frame_block(&fb, {near = 0.1, far = 100}, eye, 1, 1, 1, lights, nil, {}, {})
-	block: [size_of(Material_Block) + size_of(Frame_Block)]u8
-	block_fill(&x.fragment, {&mb, &fb}, block[:])
+	frame_block(&fb, {near = 0.1, far = 100}, eye, 1, 1, 1, lights, nil, {}, {}, 1, 1)
+	fb.map_sampler, fb.env_sampler, fb.nearest_sampler, fb.frame_sampler = SAMPLER_MAP, SAMPLER_ENV, SAMPLER_NEAREST, SAMPLER_FRAME
+	spans := [13]oksl.Gpu_Span {
+		6 = {u64(7) << 40, mem.ptr_to_bytes(&mb)},
+		7 = {u64(8) << 40, mem.ptr_to_bytes(&fb)},
+	}
+	push := Push {
+		material = spans[6].base,
+		frame    = spans[7].base,
+	}
 	// One quad, every lane the same point: its record by the inputs' names.
 	module := x.pipeline.fragment
 	values := make([]f32, module.varying_floats * 4, context.temp_allocator)
@@ -133,7 +141,7 @@ shade_fragment :: proc(p: ^Programs, m: ^Shading_Material, lights: []Shading_Lig
 	defer oksl.scratch_destroy(&scratch)
 	origin := [1][2]i32{}
 	targets := [1][][4]f32{out[:]}
-	oksl.run_fragment(&module.program, block[:x.fragment.size], {count = 1, origin = origin[:], varyings = values}, targets[:], shaded[:], &scratch)
+	oksl.run_fragment(&module.program, mem.ptr_to_bytes(&push), {count = 1, origin = origin[:], varyings = values}, targets[:], shaded[:], &scratch, {spans = spans[:], samplers = oksl.OPLAT_SAMPLERS[:]})
 	return out[0]
 }
 

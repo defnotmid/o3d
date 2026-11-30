@@ -3,7 +3,7 @@
 // material), so it is a pure function of whatever drives it; only the
 // geometry is kept (`Geometries`, made once and reused by id). The
 // software renderer (software.odin) is the pixel reference and the CPU
-// path; `o3d/sdlgpu` draws the same scene on the GPU through SDL_GPU.
+// path; `o3d/oplatgpu` draws the same scene on the GPU through `oplat/gpu`.
 //
 // Conventions are three.js's, so what is known about it carries over:
 // right-handed and Y up, the camera looking down -Z, rotations as Euler
@@ -33,7 +33,7 @@ Error :: enum u8 {
 	// No GPU device, or it can't do what is asked.
 	Device,
 	Shader,
-	// A GPU render recorded without its prepare (o3d_sdlgpu.record), or
+	// A GPU render recorded without its prepare (`oplatgpu.record`), or
 	// after another prepare started the tables' mirrors over.
 	Not_Prepared,
 }
@@ -82,7 +82,7 @@ look_at :: proc "contextless" (eye, target: Vec3, up: Vec3 = {0, 1, 0}) -> Mat4 
 
 // Perspective projection to clip space with reversed depth, 1 at near to 0
 // at far (three.js's reversedDepthBuffer: floats are densest near 0, so
-// far surfaces keep their precision), and Y up (SDL_GPU's, D3D's and
+// far surfaces keep their precision), and Y up (Vulkan's and
 // Metal's convention). `fov` is vertical, degrees. Both renderers, the
 // camera's and the lights' shadows alike: nearer is greater.
 perspective :: proc "contextless" (fov, aspect, near, far: f32) -> Mat4 {

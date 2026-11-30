@@ -1,21 +1,14 @@
 package o3d
 
-// o3d's own shading: shaders/o3d.vert and shaders/o3d.frag, oksl GLSL
-// compiled at load, a program per variant, for both renderers (SPIR-V and
-// MSL for the GPU, oksl's programs for the software renderer).
+// o3d's own shading: shaders/push/o3d.vert, o3d.frag, o3d_depth.frag and the
+// fullscreen passes, oksl GLSL (Layout.Oplat) compiled at load into push-block
+// programs for both oplatgpu and the CPU software renderer.
 //
 // A variant's shape is fixed when it compiles: its entry (what the draw is
 // and which pass draws it), its geometry (a mesh, skinned, or quads), the
 // material's flags, each map's uv set and where each layer map is, and the
 // frame's lights (each one's kind and shadow), shadow maps, environment and
-// fog. Its values are uniforms.
-//
-// The uniforms have one shape: the shaders' declarations are written from
-// the blocks' fields (Draw_Block, Material_Block, Frame_Block) as
-// u_<field>. A variant's block holds the fields it reads where oksl lays
-// them out (std140, in order), and both renderers fill it from the structs
-// by the variant's field table (`block_fill`), each field's size checked
-// when it compiles.
+// fog.
 
 import "base:runtime"
 import "core:fmt"
@@ -25,16 +18,9 @@ import "core:strings"
 import "deps:oksl"
 import curves "deps:ocurves"
 
-// shaders/o3d.frag reads an exact shape's words (its entry's fill rule,
+// shaders/push/o3d.frag reads an exact shape's words (its entry's fill rule,
 // curve.odin's CURVE_EVEN_ODD) in this layout of ocurves'.
-#assert(curves.FORMAT == 2, "ocurves' words have another layout than shaders/o3d.frag reads: use the ocurves this o3d's tag names")
-
-@(private = "file")
-VERTEX_GLSL :: #load("shaders/o3d.vert", string)
-@(private = "file")
-FRAGMENT_GLSL :: #load("shaders/o3d.frag", string)
-@(private = "file")
-DEPTH_GLSL :: #load("shaders/o3d_depth.frag", string)
+#assert(curves.FORMAT == 2, "ocurves' words have another layout than shaders/push/o3d.frag reads: use the ocurves this o3d's tag names")
 
 // Both stages' helpers, ahead of their declarations.
 @(private)
@@ -130,6 +116,11 @@ Frame_Block :: struct {
 	env_sampler:     Gpu_Sampler,
 	nearest_sampler: Gpu_Sampler,
 	frame_sampler:   Gpu_Sampler,
+	view:            Mat4,
+	proj:            Mat4,
+	opened_view:     Mat4,
+	opened_proj:     Mat4,
+	opened_eye:      [4]f32,
 }
 
 // What a draw is and which pass draws it (o3d.frag's ENTRY).
@@ -170,132 +161,15 @@ Program_Key :: struct {
 	frame:       Frame_Shape,
 }
 
-// What a fragment channel binds, by its sampler's name.
-Program_Map :: enum u8 {
-	None,
-	Color,
-	Normal,
-	Roughness,
-	Emissive,
-	Metalness,
-	Ao,
-	Alpha,
-	Env_Radiance,
-	Env_Irradiance,
-	Shadow0,
-	Shadow1,
-	Shadow2,
-	Shadow3,
-	Layer0,
-	Layer1,
-	// sampler2DArray: glass's frame behind (layer 0), the reflection (its
-	// light, layer 0; its runs, layer 1).
-	Frame,
-	// Particles: the frame's depth.
-	Scene_Depth,
-}
-
-@(rodata)
-PROGRAM_MAP_NAMES := [Program_Map]string {
-	.None           = "",
-	.Color          = "colorMap",
-	.Normal         = "normalMap",
-	.Roughness      = "roughnessMap",
-	.Emissive       = "emissiveMap",
-	.Metalness      = "metalnessMap",
-	.Ao             = "aoMap",
-	.Alpha          = "alphaMap",
-	.Env_Radiance   = "envRadianceMap",
-	.Env_Irradiance = "envIrradianceMap",
-	.Shadow0        = "shadowMap0",
-	.Shadow1        = "shadowMap1",
-	.Shadow2        = "shadowMap2",
-	.Shadow3        = "shadowMap3",
-	.Layer0         = "layerMap0",
-	.Layer1         = "layerMap1",
-	.Frame          = "frameMap",
-	.Scene_Depth    = "sceneDepth",
-}
-
-// o3d.vert's attributes: their names, where they are in a Vertex or a
-// Skin_Vertex (`skin`), and their formats.
-Program_Attribute :: enum u8 {
-	Position,
-	Normal,
-	Uv,
-	Uv1,
-	Color,
-	Joints,
-	Weights,
-}
-
-@(rodata)
-PROGRAM_ATTRIBUTES := [Program_Attribute]struct {
-	name:   string,
-	skin:   bool,
-	offset: uintptr,
-	format: oksl.Vertex_Format,
-} {
-	.Position = {"position", false, offset_of(Vertex, position), .Float3},
-	.Normal   = {"normal", false, offset_of(Vertex, normal), .Float3},
-	.Uv       = {"uv", false, offset_of(Vertex, uv), .Float2},
-	.Uv1      = {"uv1", false, offset_of(Vertex, uv1), .Float2},
-	.Color    = {"color", false, offset_of(Vertex, color), .Ubyte4_Norm},
-	.Joints   = {"joints", true, offset_of(Skin_Vertex, joints), .Ushort4},
-	.Weights  = {"weights", true, offset_of(Skin_Vertex, weights), .Float4},
-}
-
-// A storage buffer a stage reads, by its block's name.
-Program_Buffer :: enum u8 {
-	None,
-	Morph_Deltas, // the vertex stage's: Geometries.morph_deltas
-	Skin_Joints, // the vertex stage's: the frame's joint table (`joint_table`)
-	Sprite_Rows, // particles' rows (Expanded_Draws.sprite_rows)
-	Curve_Words, // exact shapes' curves (Geometries.curve_words)
-	Instance_Rows, // the vertex stage's: the frame's (Expanded_Draws.rows)
-}
-
-@(rodata)
-PROGRAM_BUFFER_NAMES := [Program_Buffer]string {
-	.None         = "",
-	.Morph_Deltas = "Morph_Deltas",
-	.Skin_Joints  = "Skin_Joints",
-	.Sprite_Rows  = "Sprite_Rows",
-	.Curve_Words  = "Curve_Words",
-	.Instance_Rows = "Instance_Rows",
-}
-
-// A field a stage's block holds: from the struct (part 0 or 1 of the
-// stage's parts) at `src` to the block at `dst`.
-Block_Field :: struct {
-	part, src, dst, size: int,
-}
-
-BLOCK_FIELDS :: 32
-
-Block_Fields :: struct {
-	fields: [BLOCK_FIELDS]Block_Field,
-	count:  int,
-	size:   int, // the block's bytes (oksl's block_size)
-}
-
-// A compiled variant and what its stages read, found once.
+// A compiled variant.
 Program :: struct {
-	key:        Program_Key,
+	key:      Program_Key,
 	// nil: it failed (`errors`).
-	pipeline:   ^oksl.Pipeline,
-	errors:     string,
-	vertex:     Block_Fields, // from Draw_Block
-	fragment:   Block_Fields, // from Material_Block and Frame_Block
-	// Each attribute's location (-1: not read).
-	attributes: [Program_Attribute]i32,
-	// Each stage's storage buffers in binding order.
-	vertex_buffers:   [3]Program_Buffer,
-	fragment_buffers: [2]Program_Buffer,
-	maps:       [oksl.SAMPLER_COUNT]Program_Map,
+	pipeline: ^oksl.Pipeline,
+	errors:   string,
 	// What the software renderer's triangle corners keep of the vertex
 	// stage's record.
-	corners:    Corner_Floats,
+	corners:  Corner_Floats,
 }
 
 // A renderer's variants, compiled the first time a draw needs one, and
@@ -304,12 +178,9 @@ Programs :: struct {
 	// The GPU code each program is compiled to (Shaders.formats): the GPU
 	// renderer's one, none for the software renderer's.
 	formats: Shader_Formats,
-	// The variants in the push-block form (shading_push.odin): shared by
-	// o3d/oplatgpu and the software renderer.
-	push:    bool,
-	list:   [dynamic]Program,
-	keys:   map[Program_Key]i32,
-	passes: [Pass]Pass_Program,
+	list:    [dynamic]Program,
+	keys:    map[Program_Key]i32,
+	passes:  [Pass]Pass_Program,
 }
 
 programs_destroy :: proc(p: ^Programs) {
@@ -378,7 +249,7 @@ program_get :: proc(p: ^Programs, key: Program_Key) -> i32 {
 	if found, ok := p.keys[key]; ok {
 		return found if p.list[found].pipeline != nil else -1
 	}
-	x := program_compile_push(key, p.formats) if p.push else program_compile(key, p.formats)
+	x := program_compile_push(key, p.formats)
 	if x.pipeline == nil {
 		fmt.eprintfln("o3d: shader variant %v failed:\n%s", key, x.errors)
 	}
@@ -388,172 +259,8 @@ program_get :: proc(p: ^Programs, key: Program_Key) -> i32 {
 	return id if x.pipeline != nil else -1
 }
 
-@(private = "file")
-program_compile :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Program) {
-	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	x.key = key
-	vp, fp := vertex_prelude(key, false), fragment_prelude(key, false)
-	fragment := DEPTH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_GLSL
-	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats))
-	if !ok {
-		x.errors = strings.clone(oksl.format_errors(errors, context.temp_allocator))
-		oksl.destroy_pipeline(p)
-		return
-	}
-	bad := strings.builder_make(context.temp_allocator)
-	x.vertex = block_fields(p.vertex, {Draw_Block, nil}, &bad)
-	x.fragment = block_fields(p.fragment, {Material_Block, Frame_Block}, &bad)
-	if strings.builder_len(bad) > 0 {
-		x.errors = strings.clone(strings.to_string(bad))
-		oksl.destroy_pipeline(p)
-		return
-	}
-	x.attributes = {.Position = -1, .Normal = -1, .Uv = -1, .Uv1 = -1, .Color = -1, .Joints = -1, .Weights = -1}
-	for in_ in p.vertex.stage_inputs {
-		for a in Program_Attribute {
-			if in_.name == PROGRAM_ATTRIBUTES[a].name {
-				x.attributes[a] = i32(in_.location)
-			}
-		}
-	}
-	x.corners = corner_floats(p)
-	for b, i in p.vertex.storage_buffers {
-		x.vertex_buffers[i] = program_buffer(b.name)
-	}
-	for b, i in p.fragment.storage_buffers {
-		x.fragment_buffers[i] = program_buffer(b.name)
-	}
-	for name, ch in p.fragment.channel_names {
-		for k in Program_Map {
-			if k != .None && name == PROGRAM_MAP_NAMES[k] {
-				x.maps[ch] = k
-			}
-		}
-	}
-	x.pipeline = p
-	return
-}
-
-@(private = "file")
-program_buffer :: proc(name: string) -> Program_Buffer {
-	for b in Program_Buffer {
-		if b != .None && name == PROGRAM_BUFFER_NAMES[b] {
-			return b
-		}
-	}
-	return .None
-}
-
-// A stage's field table: each uniform it reads, from the part whose field
-// it is (u_<field>), its size checked against oksl's layout.
-@(private = "file")
-block_fields :: proc(m: ^oksl.Module, parts: [2]typeid, bad: ^strings.Builder) -> (out: Block_Fields) {
-	out.size = m.block_size
-	limit := 0
-	for t in parts {
-		if t != nil {
-			limit += type_info_of(t).size
-		}
-	}
-	if m.block_size > limit {
-		fmt.sbprintf(bad, "a block of %d bytes, more than its parts' %d\n", m.block_size, limit)
-	}
-	for t, part in parts {
-		if t == nil {
-			continue
-		}
-		for f in reflect.struct_fields_zipped(t) {
-			if is_handle(f.type) {
-				continue
-			}
-			name := strings.concatenate({"u_", f.name}, context.temp_allocator)
-			for u in m.uniforms {
-				if u.name != name {
-					continue
-				}
-				size := u.count * u.stride if u.count > 0 else u.size
-				if size != f.type.size {
-					fmt.sbprintf(bad, "%s: %d bytes in the shader, %d in %v\n", name, size, f.type.size, t)
-				}
-				out.fields[out.count] = {part, int(f.offset), u.offset, f.type.size}
-				out.count += 1
-			}
-		}
-	}
-	return
-}
-
-// A stage's block for a draw: the fields it reads, from its parts, into
-// `out` (Block_Fields.size bytes; std140's gaps are left as they are).
-block_fill :: proc "contextless" (fields: ^Block_Fields, parts: [2]rawptr, out: []u8) {
-	for f in fields.fields[:fields.count] {
-		copy(out[f.dst:][:f.size], ([^]u8)(parts[f.part])[f.src:][:f.size])
-	}
-}
-
-// The parts' declarations, from their fields: u_<field>.
-@(private = "file")
-write_uniforms :: proc(b: ^strings.Builder, parts: []typeid) {
-	for t in parts {
-		for f in reflect.struct_fields_zipped(t) {
-			if is_handle(f.type) {
-				continue
-			}
-			name, count := glsl_type(f.type)
-			if count > 0 {
-				fmt.sbprintf(b, "uniform %s u_%s[%d];\n", name, f.name, count)
-			} else {
-				fmt.sbprintf(b, "uniform %s u_%s;\n", name, f.name)
-			}
-		}
-	}
-}
-
-// A push-block form's handle, or an array of them: not a uniform.
-@(private = "file")
-is_handle :: proc(t: ^runtime.Type_Info) -> bool {
-	#partial switch v in t.variant {
-	case runtime.Type_Info_Enumerated_Array:
-		return is_handle(v.elem)
-	case runtime.Type_Info_Array:
-		return is_handle(v.elem)
-	}
-	return t.id == Gpu_Texture || t.id == Gpu_Texture_Array || t.id == Gpu_Sampler
-}
-
-// A field's GLSL type (and array length), for the types whose std140
-// layout is Odin's: 4-byte scalars, [4] vectors of them, Mat4, and arrays
-// of those 16- and 64-byte elements.
-@(private = "file")
-glsl_type :: proc(field: ^runtime.Type_Info) -> (name: string, count: int) {
-	ti := runtime.type_info_base(field)
-	#partial switch v in ti.variant {
-	case runtime.Type_Info_Float:
-		return "float", 0
-	case runtime.Type_Info_Integer:
-		return "int" if v.signed else "uint", 0
-	case runtime.Type_Info_Matrix:
-		assert(v.row_count == 4 && v.column_count == 4)
-		return "mat4", 0
-	case runtime.Type_Info_Array:
-		elem := runtime.type_info_base(v.elem)
-		#partial switch e in elem.variant {
-		case runtime.Type_Info_Float:
-			assert(v.count == 4, "only [4] vectors share std140's layout")
-			return "vec4", 0
-		case runtime.Type_Info_Integer:
-			assert(v.count == 4, "only [4] vectors share std140's layout")
-			return "ivec4" if e.signed else "uvec4", 0
-		}
-		inner, n := glsl_type(v.elem)
-		assert(n == 0 && (elem.size == 16 || elem.size == 64), "arrays of 16- or 64-byte elements only")
-		return inner, v.count
-	}
-	panic("a type std140 lays out differently")
-}
-
 @(private)
-vertex_prelude :: proc(key: Program_Key, push: bool) -> string {
+vertex_prelude :: proc(key: Program_Key) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, O3D_COMMON)
 	fmt.sbprintf(&b, "#define GEOMETRY %d\n", int(key.geometry))
@@ -562,11 +269,7 @@ vertex_prelude :: proc(key: Program_Key, push: bool) -> string {
 	for f in key.flags & {.Triplanar, .Transmission, .Instance_Tint} {
 		fmt.sbprintf(&b, "#define FLAG_%s 1\n", strings.to_upper(reflect.enum_string(f), context.temp_allocator))
 	}
-	if push {
-		write_structs(&b)
-	} else {
-		write_uniforms(&b, {Draw_Block})
-	}
+	write_structs(&b)
 	return strings.to_string(b)
 }
 
@@ -624,10 +327,9 @@ uv_sets_read :: proc "contextless" (key: Program_Key) -> (sets: bit_set[0 ..< 2]
 }
 
 @(private)
-fragment_prelude :: proc(key: Program_Key, push: bool) -> string {
+fragment_prelude :: proc(key: Program_Key) -> string {
 	b := strings.builder_make(context.temp_allocator)
-	// The frame's fields: its block's through its pointer, or uniforms.
-	u := "frame[0]." if push else "u_"
+	u :: "frame[0]."
 	strings.write_string(&b, O3D_COMMON)
 	fmt.sbprintf(&b, "#define ENTRY %d\n", int(key.entry))
 	for f in key.flags {
@@ -667,17 +369,13 @@ fragment_prelude :: proc(key: Program_Key, push: bool) -> string {
 	for set in uv_sets_read(key) {
 		fmt.sbprintf(&b, "#define UV%d 1\n", set)
 	}
-	// The layers' maps: in layerMap0, layerMap1 (the push-block form: in
-	// their slots), or none (white).
+	// The layers' maps: in their slots, or none (white).
 	textures := 0
 	for lm in Layer_Map {
 		t := (key.layer_slots >> (4 * u32(lm))) & 15
 		name := strings.to_upper(reflect.enum_string(lm), context.temp_allocator)
-		if (t == 1 || t == 2) && push {
+		if t == 1 || t == 2 {
 			fmt.sbprintf(&b, "#define LAYER_%s MAP(%s)\n#define LAYER_TEX_%s %d\n", name, name, name, t)
-			textures = max(textures, int(t))
-		} else if t == 1 || t == 2 {
-			fmt.sbprintf(&b, "#define LAYER_%s MAP(layerMap%d, %s)\n#define LAYER_TEX_%s %d\n", name, t - 1, name, name, t)
 			textures = max(textures, int(t))
 		} else {
 			fmt.sbprintf(&b, "#define LAYER_%s vec4(1.0)\n#define LAYER_TEX_%s 0\n", name, name)
@@ -685,14 +383,13 @@ fragment_prelude :: proc(key: Program_Key, push: bool) -> string {
 	}
 	fmt.sbprintf(&b, "#define LAYER_TEXTURES %d\n", textures)
 	// The shadow maps' factors at the point.
-	shadow_map := "frame[0].shadow_maps[%d]" if push else "shadowMap%d"
 	strings.write_string(&b, "#define RECEIVE_SHADOWS")
 	for i in 0 ..< shadow_maps {
-		fmt.sbprintf(&b, " g_shadows[%d] = shadow_factor(%s, %sshadow_matrix[%d], %sshadow_params[%d], %sshadow_from[%d], v_world, n);", i, fmt.tprintf(shadow_map, i), u, i, u, i, u, i)
+		fmt.sbprintf(&b, " g_shadows[%d] = shadow_factor(frame[0].shadow_maps[%d], %sshadow_matrix[%d], %sshadow_params[%d], %sshadow_from[%d], v_world, n);", i, i, u, i, u, i, u, i)
 	}
 	strings.write_string(&b, "\n#define SHADOW_ONLY_MASK")
 	for i in 0 ..< shadow_maps {
-		fmt.sbprintf(&b, " mask *= shadow_factor(%s, %sshadow_matrix[%d], %sshadow_params[%d], %sshadow_from[%d], v_world, sn);", fmt.tprintf(shadow_map, i), u, i, u, i, u, i)
+		fmt.sbprintf(&b, " mask *= shadow_factor(frame[0].shadow_maps[%d], %sshadow_matrix[%d], %sshadow_params[%d], %sshadow_from[%d], v_world, sn);", i, u, i, u, i, u, i)
 	}
 	// The lights, each by its kind (no braces: fmt reads them).
 	strings.write_string(&b, "\n#define O3D_LIGHTS")
@@ -715,11 +412,7 @@ fragment_prelude :: proc(key: Program_Key, push: bool) -> string {
 		}
 	}
 	strings.write_string(&b, "\n")
-	if push {
-		write_structs(&b)
-	} else {
-		write_uniforms(&b, {Material_Block, Frame_Block})
-	}
+	write_structs(&b)
 	if .Curves in key.flags {
 		strings.write_string(&b, curves.GLSL)
 	}
@@ -731,7 +424,7 @@ fragment_prelude :: proc(key: Program_Key, push: bool) -> string {
 // Whether an alpha-masked material with no opacity/color map is discarded
 // completely by its scalar opacity alone (and thus draws no depth).
 alpha_masked_out :: #force_inline proc "contextless" (m: ^Shading_Material) -> bool {
-	return .Alpha_Mask in m.flags && m.flags & {.Color_Map, .Alpha_Map} == {} && m.opacity < m.alpha_cutoff
+	return m.shader == 0 && .Alpha_Mask in m.flags && m.flags & {.Color_Map, .Alpha_Map} == {} && m.opacity < m.alpha_cutoff
 }
 
 // The vertex stage's block for a draw: `mvp` and `model`, its active morph
@@ -833,13 +526,15 @@ material_map_ids :: proc "contextless" (m: ^Shading_Material) -> (ids: [Texture_
 }
 
 // The pass's part, as both renderers make it: through `camera` at `eye`
-// (the mirror's pass: its image) and `view_proj`, `width x height`.
-frame_block :: proc "contextless" (out: ^Frame_Block, camera: Camera, eye: Vec3, view_proj: Mat4, width, height: int, lights: []Shading_Light, shadows: []Shadow, env: Shading_Environment, fog: Fog) {
+// (the mirror's pass: its image), `view`, `proj`, and `view_proj`, `width x height`.
+frame_block :: proc "contextless" (out: ^Frame_Block, camera: Camera, eye: Vec3, view_proj: Mat4, width, height: int, lights: []Shading_Light, shadows: []Shadow, env: Shading_Environment, fog: Fog, view: Mat4 = 1, proj: Mat4 = 1) {
 	out^ = {}
 	near := camera.near if camera.near > 0 else 0.1
 	far := camera.far if camera.far > near else near * 1e4
 	out.eye = {eye.x, eye.y, eye.z, 0}
 	out.view_proj = view_proj
+	out.view = view
+	out.proj = proj
 	out.frame = {f32(width), f32(height), 0, 0}
 	out.camera = {near, far, 1 if camera.orthographic else 0, 0}
 	for sh, i in shadows {
@@ -850,10 +545,15 @@ frame_block :: proc "contextless" (out: ^Frame_Block, camera: Camera, eye: Vec3,
 	if env.radiance != 0 {
 		out.env = {env.intensity, env.max_lod, 0, 0}
 	}
-	if fog.kind != .None {
-		fog_near, fog_far, density := fog_terms(fog)
+	if fog.kind == .Linear {
+		fog_near, fog_far, _ := fog_terms(fog)
 		fc := linear(fog.color)
-		out.fog = {fog_near, fog_far, density, 0}
+		out.fog = {fog_near, fog_far, 0, 1}
+		out.fog_color = {fc.r, fc.g, fc.b, 0}
+	} else if fog.kind == .Exp2 {
+		_, _, density := fog_terms(fog)
+		fc := linear(fog.color)
+		out.fog = {0, 0, density, 2}
 		out.fog_color = {fc.r, fc.g, fc.b, 0}
 	}
 	for l, i in lights {
@@ -862,6 +562,21 @@ frame_block :: proc "contextless" (out: ^Frame_Block, camera: Camera, eye: Vec3,
 		out.light_vector[i] = {l.vector.x, l.vector.y, l.vector.z, 0}
 		out.light_falloff[i] = {l.distance, l.decay, 0, 0}
 	}
+}
+
+// Per-shadow pass Frame_Block so custom `position()` receives the light's camera.
+frame_block_shadow :: proc "contextless" (out: ^Frame_Block, sh: Shadow) {
+	out^ = {}
+	out.eye = {sh.eye.x, sh.eye.y, sh.eye.z, 0}
+	out.view_proj = sh.view_proj
+	out.view = sh.view
+	out.proj = sh.proj
+	out.frame = {f32(sh.size), f32(sh.size), 0, 0}
+	out.camera = {0, 0, 1 if sh.orthographic else 0, 0}
+	out.map_sampler = SAMPLER_MAP
+	out.env_sampler = SAMPLER_ENV
+	out.nearest_sampler = SAMPLER_NEAREST
+	out.frame_sampler = SAMPLER_FRAME
 }
 
 // ---- fullscreen passes ----------------------------------------------------------------
@@ -906,24 +621,6 @@ Pass_Map :: enum u8 {
 	Background,
 }
 
-@(rodata)
-PASS_MAP_NAMES := [Pass_Map]string {
-	.None       = "",
-	.Light      = "lightMap",
-	.Bloom      = "bloomMap",
-	.Depth      = "depthMap",
-	.Tiles      = "tileMap",
-	.Half       = "halfMap",
-	.Half_Keys  = "halfKeyMap",
-	.Velocity   = "velocityMap",
-	.Nearness   = "nearnessMap",
-	.Motion     = "motionMap",
-	.Background = "bgMap",
-}
-
-@(private = "file")
-POST_GLSL :: #load("shaders/post.frag", string)
-
 // The post passes' uniforms: the tone mapping and exposure; the focus, blur and its most (pixels), the tiles a blur
 // reaches; the camera's near, far, orthographic; the frame's size, its
 // tiles across and down; the motion blur's longest half streak, nearness's
@@ -944,16 +641,6 @@ Post_Block :: struct {
 	maps:        [Pass_Map]Gpu_Texture,
 	linear_sampler: Gpu_Sampler,
 }
-
-@(private = "file", rodata)
-PASS_SOURCES := #partial [Pass]string {
-	.Background   = #load("shaders/background.frag", string),
-	.Velocity_Far = #load("shaders/velocity_far.frag", string),
-	.Depth_Image  = #load("shaders/depth_image.frag", string),
-}
-
-@(private = "file")
-FULLSCREEN_GLSL :: #load("shaders/fullscreen.vert", string)
 
 // A pass's block's struct.
 @(private)
@@ -993,14 +680,10 @@ Depth_Image_Block :: struct {
 	depth_sampler: Gpu_Sampler,
 }
 
-// A fullscreen pass's program and its block's field table (nil pipeline:
-// it failed, `errors`).
+// A fullscreen pass's program (nil pipeline: it failed, `errors`).
 Pass_Program :: struct {
 	pipeline: ^oksl.Pipeline,
 	errors:   string,
-	block:    Block_Fields,
-	// What each fragment channel reads.
-	maps:     [oksl.SAMPLER_COUNT]Pass_Map,
 }
 
 // What the passes share with Odin, defined in their prelude: the depth of
@@ -1022,41 +705,14 @@ pass_get :: proc(p: ^Programs, pass: Pass) -> ^Pass_Program {
 		b := strings.builder_make(context.temp_allocator)
 		strings.write_string(&b, O3D_COMMON)
 		write_pass_constants(&b)
-		source, block := PASS_SOURCES[pass], PASS_BLOCKS[pass]
 		if pass in POST_PASSES {
-			source, block = POST_GLSL, Post_Block
 			fmt.sbprintf(&b, "#define PASS_%s 1\n", strings.to_upper(reflect.enum_string(pass), context.temp_allocator))
 		}
-		if p.push {
-			x.pipeline, x.errors = pass_compile_push(pass, strings.to_string(b), p.formats)
-			if x.pipeline == nil {
-				fmt.eprintfln("o3d: the %v pass failed:\n%s", pass, x.errors)
-				return nil
-			}
-			return x
-		}
-		write_uniforms(&b, {block})
-		pl, errors, ok := oksl.compile_pipeline({vertex = FULLSCREEN_GLSL, fragment = source, vertex_prelude = O3D_COMMON, fragment_prelude = strings.to_string(b)}, shader_options(p.formats))
-		bad := strings.builder_make(context.temp_allocator)
-		if ok {
-			x.block = block_fields(pl.fragment, {block, nil}, &bad)
-			for name, ch in pl.fragment.channel_names {
-				for k in Pass_Map {
-					if k != .None && name == PASS_MAP_NAMES[k] {
-						x.maps[ch] = k
-					}
-				}
-			}
-		} else {
-			strings.write_string(&bad, oksl.format_errors(errors, context.temp_allocator))
-		}
-		if strings.builder_len(bad) > 0 {
-			x.errors = strings.clone(strings.to_string(bad))
+		x.pipeline, x.errors = pass_compile_push(pass, strings.to_string(b), p.formats)
+		if x.pipeline == nil {
 			fmt.eprintfln("o3d: the %v pass failed:\n%s", pass, x.errors)
-			oksl.destroy_pipeline(pl)
 			return nil
 		}
-		x.pipeline = pl
 	}
 	return x if x.pipeline != nil else nil
 }

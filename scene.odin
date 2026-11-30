@@ -169,7 +169,7 @@ focus_of :: proc "contextless" (c: Camera, height: int) -> (f: Focus, ok: bool) 
 // roughness as far as their ray runs (`reflection_lod`, `reflected_run`):
 // sharp where things touch it.
 // Not drawn when the camera is behind it or no surface that shows it is in
-// view. ShaderMaterials are mirrored unclipped, with no runs.
+// view. Custom materials clip and write mirror runs via their mirror variant.
 Reflector :: struct {
 	// A point on the plane, and its normal toward the side it mirrors (a
 	// zero normal: no reflector).
@@ -231,7 +231,7 @@ Material_Flag :: enum u8 {
 	// roughness blurring it more the farther its ray runs (sharp where
 	// things touch the plane). Where the mirror shows nothing (past what it
 	// drew) the environment does. The standard lit material's (not basic,
-	// toon, a ShaderMaterial, a particle or a shadow catcher); transmission
+	// toon, a custom material, a particle or a shadow catcher); transmission
 	// takes its place where both are set.
 	Reflector,
 }
@@ -265,8 +265,8 @@ Texture_Transform :: struct {
 }
 
 // MeshStandardMaterial (or MeshBasicMaterial with `.Basic`, MeshToonMaterial
-// with `.Toon`), or a ShaderMaterial with `shader` (shader.odin): then only
-// `side`, `.Transparent` and `uniforms` apply.
+// with `.Toon`), or a custom material with `shader` (shader.odin): then only
+// `side`, `.Transparent`, `.Additive`, `params` and `shader_maps` apply.
 Material :: struct {
 	color:               Vec3, // sRGB
 	metalness:           f32,
@@ -372,10 +372,10 @@ Material :: struct {
 	// a share of the scene's (three.js's envMapIntensity; 0 means 1).
 	env_intensity:       f32,
 	shader:              Shader_Id,
-	// The shader's uniforms, from `scene_uniforms`.
-	uniforms:            Uniform_Range,
-	// The shader's `uniform sampler2D`s by channel (`shader_map` finds a
-	// sampler's by name): mipmapped, repeating; 0 samples white.
+	// The shader's parameters (`scene_params`, `scene_pack_params`).
+	params:              Param_Range,
+	// The shader's custom textures (`shader_texture` finds a name's slot):
+	// mipmapped, repeating; 0 samples white.
 	shader_maps:         [SHADER_MAPS]Texture_Id,
 }
 
@@ -383,19 +383,6 @@ Map_Projection :: enum u8 {
 	Uv,
 	Object,
 	World,
-}
-
-// A ShaderMaterial uniform, three.js's `uniforms: { name: { value } }`: its
-// float components (vectors; matrices column by column; arrays element by
-// element; ints and bools converted). The name is borrowed until the frame
-// is drawn.
-Uniform :: struct {
-	name:  string,
-	value: []f32,
-}
-
-Uniform_Range :: struct {
-	first, count: u32,
 }
 
 MAX_JOINTS :: 64
@@ -473,19 +460,14 @@ Scene :: struct {
 	// The plane mirroring the scene for materials' `reflection` (none with
 	// a zero normal).
 	reflector:             Reflector,
-	// Also draw the frame's depth (`software_depth`, `o3d_sdlgpu.depth` /
+	// Also draw the frame's depth (`software_depth`, `oplatgpu.depth` /
 	// `read_depth`): per pixel, the depth both renderers test (reversed: 1
 	// near, 0 far, 0 where nothing is) of the nearest opaque draw at its centre, as
 	// `camera_project` gives a point's. For post effects (depth of field,
 	// haze) and to know whether something hides a point (a flare, a label).
 	depth:                 bool,
-	// ShaderMaterials' uniforms: each a name and its floats'
-	// uniform_floats[first:][:count].
-	uniforms:              [dynamic]struct {
-		name:         string,
-		first, count: u32,
-	},
-	uniform_floats:        [dynamic]f32,
+	// Custom materials' raw Odin-layout parameter bytes (16-byte aligned ranges).
+	param_bytes:           [dynamic]u8,
 	// Skinned draws' joint matrices: draw i's are joints[draw_joints[i].first:][:draw_joints[i].count].
 	draw_joints:           [dynamic]Joint_Range,
 	joints:                [dynamic]Mat4,
@@ -501,9 +483,11 @@ Scene :: struct {
 	draw_opened_instances: [dynamic]Instance_Range,
 	draw_opened_joints:    [dynamic]Joint_Range,
 	draw_opened_morphs:    [dynamic]Morph_Range,
-	// A ShaderMaterial's uniforms at the opening, for its vertex stage
-	// (`scene_uniforms`'; none: as now).
-	draw_opened_uniforms:  [dynamic]Uniform_Range,
+	// Custom materials' parameters at shutter open (`scene_set_draw_opened_params`; unset: as now).
+	draw_opened_params:    [dynamic]struct {
+		r:   Param_Range,
+		set: bool,
+	},
 	morph_weights:         [dynamic]f32,
 	// Instanced draws' instances: draw i's are instances[draw_instances[i].first:][:draw_instances[i].count].
 	draw_instances:        [dynamic]Instance_Range,
@@ -532,8 +516,7 @@ scene_clear :: proc(s: ^Scene) {
 	s.depth = false
 	clear(&s.lights)
 	clear(&s.draws)
-	clear(&s.uniforms)
-	clear(&s.uniform_floats)
+	clear(&s.param_bytes)
 	clear(&s.draw_joints)
 	clear(&s.joints)
 	clear(&s.draw_morphs)
@@ -541,7 +524,7 @@ scene_clear :: proc(s: ^Scene) {
 	clear(&s.draw_opened_instances)
 	clear(&s.draw_opened_joints)
 	clear(&s.draw_opened_morphs)
-	clear(&s.draw_opened_uniforms)
+	clear(&s.draw_opened_params)
 	clear(&s.morph_weights)
 	clear(&s.draw_instances)
 	clear(&s.instances)
@@ -763,14 +746,72 @@ scene_points :: proc(s: ^Scene, positions: []Vec3, colors: []Vec4 = nil) -> Geom
 	return id
 }
 
-// Keeps uniforms for a material (`Material.uniforms`) this frame.
-scene_uniforms :: proc(s: ^Scene, values: ..Uniform) -> Uniform_Range {
-	r := Uniform_Range{u32(len(s.uniforms)), u32(len(values))}
-	for v in values {
-		append(&s.uniforms, type_of(s.uniforms[0]){v.name, u32(len(s.uniform_floats)), u32(len(v.value))})
-		append(&s.uniform_floats, ..v.value)
+// Stores raw Odin-layout parameter bytes for a custom material this frame
+// (`Material.params`), 16-byte aligned.
+scene_params_bytes :: proc(s: ^Scene, bytes: []u8) -> Param_Range {
+	n := len(bytes)
+	if n == 0 {
+		return {}
 	}
-	return r
+	old := len(s.param_bytes)
+	alias_off := -1
+	if old > 0 {
+		base := uintptr(raw_data(s.param_bytes))
+		src := uintptr(raw_data(bytes))
+		if src >= base && src - base + uintptr(n) <= uintptr(old) {
+			alias_off = int(src - base)
+		}
+	}
+	off := (old + 15) & ~int(15)
+	table_grow_non_zero(&s.param_bytes, off + n)
+	if off > old {
+		slice.zero(s.param_bytes[old:off])
+	}
+	src_slice := s.param_bytes[alias_off:][:n] if alias_off >= 0 else bytes
+	copy(s.param_bytes[off:], src_slice)
+	return {u32(off), u32(n)}
+}
+
+// Stores an Odin parameter struct value for a custom material this frame.
+scene_params :: proc(s: ^Scene, value: $T) -> Param_Range {
+	v := value
+	return scene_params_bytes(s, ([^]u8)(&v)[:size_of(T)])
+}
+
+// Packs named parameter values into `s.param_bytes` for shader `id`.
+scene_pack_params :: proc(s: ^Scene, shaders: ^Shaders, id: Shader_Id, values: ..Param) -> Param_Range {
+	sz := shader_params_size(shaders, id)
+	if sz == 0 {
+		return {}
+	}
+	old := len(s.param_bytes)
+	off := (old + 15) & ~int(15)
+	table_grow_non_zero(&s.param_bytes, off + sz)
+	slice.zero(s.param_bytes[old:][:off - old + sz])
+	shader_pack_params(shaders, id, s.param_bytes[off:][:sz], ..values)
+	return {u32(off), u32(sz)}
+}
+
+// Clones `base` (when matching `shader_params_size`) and applies `overrides` at shutter open.
+scene_pack_opened_params :: proc(s: ^Scene, shaders: ^Shaders, id: Shader_Id, base: Param_Range, overrides: ..Param) -> Param_Range {
+	sz := shader_params_size(shaders, id)
+	if sz == 0 {
+		return {}
+	}
+	old := len(s.param_bytes)
+	off := (old + 15) & ~int(15)
+	table_grow_non_zero(&s.param_bytes, off + sz)
+	if off > old {
+		slice.zero(s.param_bytes[old:off])
+	}
+	dst := s.param_bytes[off:][:sz]
+	if int(base.size) == sz && int(base.offset) + sz <= old {
+		copy(dst, s.param_bytes[base.offset:][:sz])
+	} else {
+		slice.zero(dst)
+	}
+	shader_pack_params(shaders, id, dst, ..overrides)
+	return {u32(off), u32(sz)}
 }
 
 // Keeps joint matrices in `s.joints` this frame.
@@ -829,21 +870,20 @@ scene_set_draw_opened_joints :: proc(s: ^Scene, di: int, r: Joint_Range) {
 	}
 }
 
-// Draw `di`'s ShaderMaterial uniforms at the shutter's opening (motion
-// blur: its vertex stage run as it was then), from `scene_uniforms`.
-scene_set_draw_opened_uniforms :: proc(s: ^Scene, di: int, r: Uniform_Range) {
-	if r.count > 0 {
-		draw_table_set(&s.draw_opened_uniforms, di, r)
+// Sets draw `di`'s custom shader parameters at shutter opening (`position()` runs twice).
+scene_set_draw_opened_params :: proc(s: ^Scene, di: int, r: Param_Range) {
+	if di >= 0 {
+		draw_table_set(&s.draw_opened_params, di, type_of(s.draw_opened_params[0]){r = r, set = true})
 	}
 }
 
-// Draw `di`'s uniforms at the shutter's opening (none: `ok` false).
-scene_draw_opened_uniforms :: #force_inline proc "contextless" (s: ^Scene, di: int) -> (r: Uniform_Range, ok: bool) {
-	if di < 0 || di >= len(s.draw_opened_uniforms) {
+// Draw `di`'s parameters at shutter opening (`ok` false when unset).
+scene_draw_opened_params :: #force_inline proc "contextless" (s: ^Scene, di: int) -> (r: Param_Range, ok: bool) {
+	if di < 0 || di >= len(s.draw_opened_params) {
 		return
 	}
-	r = s.draw_opened_uniforms[di]
-	return r, r.count > 0
+	entry := s.draw_opened_params[di]
+	return entry.r, entry.set
 }
 
 // Draw `di`'s joint matrices (nil when unskinned).
@@ -975,8 +1015,7 @@ scene_materials :: proc "contextless" (s: ^Scene) -> []Material {
 scene_destroy :: proc(s: ^Scene) {
 	delete(s.lights)
 	delete(s.draws)
-	delete(s.uniforms)
-	delete(s.uniform_floats)
+	delete(s.param_bytes)
 	delete(s.draw_joints)
 	delete(s.joints)
 	delete(s.draw_morphs)
@@ -984,7 +1023,7 @@ scene_destroy :: proc(s: ^Scene) {
 	delete(s.draw_opened_instances)
 	delete(s.draw_opened_joints)
 	delete(s.draw_opened_morphs)
-	delete(s.draw_opened_uniforms)
+	delete(s.draw_opened_params)
 	delete(s.morph_weights)
 	delete(s.draw_instances)
 	delete(s.instances)
@@ -995,8 +1034,8 @@ scene_destroy :: proc(s: ^Scene) {
 	s^ = {}
 }
 
-// One instance of a draw as the vertex stages read it (o3d.vert's and a
-// ShaderMaterial's `Instance_Rows`, std430): its model, normal matrix and
+// One instance of a draw as the vertex stage reads it (o3d.vert's
+// `Instance_Rows`, std430): its model, normal matrix and
 // model at the shutter's opening by their columns (a buffer element holds
 // no matrices), the linear colour the material's is multiplied by (white:
 // none; w the instance's index, three.js's instanceId) and the linear
@@ -1022,7 +1061,7 @@ Draw_Bound :: struct {
 
 // Per-frame expanded draws and camera-facing quad geometries for
 // outlines, LineSegments, Points and exact shapes, and every draw's
-// instance rows and bounds, shared by the software renderer and o3d/sdlgpu
+// instance rows and bounds, shared by the software renderer and `o3d/oplatgpu`
 // (zero warm-frame allocations).
 Expanded_Draws :: struct {
 	scene:       Scene,
@@ -1296,8 +1335,7 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 	out.reflector = scene.reflector
 	out.depth = scene.depth
 	append(&out.lights, ..scene.lights[:])
-	append(&out.uniforms, ..scene.uniforms[:])
-	append(&out.uniform_floats, ..scene.uniform_floats[:])
+	append(&out.param_bytes, ..scene.param_bytes[:])
 	append(&out.joints, ..scene.joints[:])
 	append(&out.morph_weights, ..scene.morph_weights[:])
 	// The instances as they are: an instanced mesh's draw keeps its ranges.
@@ -1318,7 +1356,7 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 		j_range := scene.draw_joints[di] if di < len(scene.draw_joints) else Joint_Range{}
 		m_range := scene.draw_morphs[di] if di < len(scene.draw_morphs) else Morph_Range{}
 		oj_range := scene.draw_opened_joints[di] if di < len(scene.draw_opened_joints) else Joint_Range{}
-		ou_range, _ := scene_draw_opened_uniforms(scene, di)
+		op_range, has_op := scene_draw_opened_params(scene, di)
 		om_range := scene.draw_opened_morphs[di] if di < len(scene.draw_opened_morphs) else Morph_Range{}
 		d_opened := scene_draw_opened(scene, di)
 		insts := scene_draw_instances(scene, di)
@@ -1436,7 +1474,9 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 				scene_set_draw_morphs(out, ei, m_range)
 				scene_set_draw_opened_joints(out, ei, oj_range)
 				scene_set_draw_opened_morphs(out, ei, om_range)
-				scene_set_draw_opened_uniforms(out, ei, ou_range)
+				if has_op {
+					scene_set_draw_opened_params(out, ei, op_range)
+				}
 				opened_set(out, ei, d_opened)
 				if outline_geo_id != 0 {
 					opened_set(out, len(out.draws), d_opened)
@@ -1455,7 +1495,9 @@ expand_draws :: proc(exp: ^Expanded_Draws, scene: ^Scene, geos: ^Geometries, vie
 				scene_set_draw_morphs(out, ei, m_range)
 				scene_set_draw_opened_joints(out, ei, oj_range)
 				scene_set_draw_opened_morphs(out, ei, om_range)
-				scene_set_draw_opened_uniforms(out, ei, ou_range)
+				if has_op {
+					scene_set_draw_opened_params(out, ei, op_range)
+				}
 				opened_set(out, ei, d_opened)
 				if outline_geo_id != 0 {
 					oi := len(out.draws)
@@ -1819,7 +1861,7 @@ motion_of :: proc "contextless" (s: ^Scene) -> bool {
 		return false
 	}
 	_, moved := s.camera.opened.?
-	return moved || len(s.draw_opened) > 0 || len(s.draw_opened_instances) > 0 || len(s.draw_opened_joints) > 0 || len(s.draw_opened_morphs) > 0 || len(s.draw_opened_uniforms) > 0
+	return moved || len(s.draw_opened) > 0 || len(s.draw_opened_instances) > 0 || len(s.draw_opened_joints) > 0 || len(s.draw_opened_morphs) > 0 || len(s.draw_opened_params) > 0
 }
 
 // The camera's view and projection for a `width x height` target.
@@ -1934,23 +1976,29 @@ draw_order :: proc(scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, view, pr
 	clear(order)
 	materials := scene_materials(scene)
 	view_proj := proj * view
-	seen :: #force_inline proc(shaders: ^Shaders, m: Material, b: Draw_Bound, view_proj: Mat4) -> bool {
-		return (m.shader == 0 || shader_get(shaders, m.shader) != nil) && draw_seen(b, view_proj)
+	seen :: #force_inline proc(scene: ^Scene, shaders: ^Shaders, di: int, m: Material, b: Draw_Bound, view_proj: Mat4) -> bool {
+		if m.shader != 0 {
+			op, has_op := scene_draw_opened_params(scene, di)
+			if !shader_draw_valid(shaders, m.shader, m.params, len(scene.param_bytes), op, has_op) {
+				return false
+			}
+		}
+		return draw_seen(b, view_proj)
 	}
 	for m, i in materials {
-		if !blended(m) && !transmissive(m) && seen(shaders, m, exp.bounds[i], view_proj) {
+		if !blended(m) && !transmissive(m) && seen(scene, shaders, i, m, exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
 	snapshot = len(order)
 	for m, i in materials {
-		if transmissive(m) && seen(shaders, m, exp.bounds[i], view_proj) {
+		if transmissive(m) && seen(scene, shaders, i, m, exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
 	first := len(order)
 	for m, i in materials {
-		if blended(m) && !transmissive(m) && seen(shaders, m, exp.bounds[i], view_proj) {
+		if blended(m) && !transmissive(m) && seen(scene, shaders, i, m, exp.bounds[i], view_proj) {
 			append(order, i)
 		}
 	}
@@ -2076,10 +2124,13 @@ sphere_visible :: proc "contextless" (view_proj: Mat4, centre: Vec3, radius: f32
 }
 
 // Blended over what is behind: transparent, with opacity under 1 or alpha
-// from elsewhere (a colour map's, its vertices', a ShaderMaterial's, an
-// exact shape's coverage), as three.js blends any transparent material.
+// from elsewhere (a colour map's, its vertices', an exact shape's coverage,
+// or a transparent custom material).
 blended :: proc "contextless" (m: Material) -> bool {
-	return .Shadow_Only in m.flags || .Additive in m.flags || .Transparent in m.flags && (m.opacity < 1 || m.color_map != 0 || m.alpha_map != 0 || .Vertex_Colors in m.flags || m.shader != 0 || m.mode == .Curves || m.mode == .Sprites)
+	if m.shader != 0 {
+		return .Additive in m.flags || .Transparent in m.flags
+	}
+	return .Shadow_Only in m.flags || .Additive in m.flags || .Transparent in m.flags && (m.opacity < 1 || m.color_map != 0 || m.alpha_map != 0 || .Vertex_Colors in m.flags || m.mode == .Curves || m.mode == .Sprites)
 }
 
 // How a draw's colour meets what is drawn before it: replacing it (its
@@ -2223,6 +2274,7 @@ Shading_Material :: struct {
 	layer_slots:   u32,
 	layer_textures: [LAYER_TEXTURES]Texture_Id,
 	shader:        Shader_Id, // 0: the standard material
+	params:        Param_Range,
 	shader_maps:   [SHADER_MAPS]Texture_Id,
 	// Triplanar (`.Triplanar`): repeats per unit and the weights' power.
 	projection_scale, projection_sharpness: f32,
@@ -2349,6 +2401,26 @@ shading_materials :: proc(materials: []Material, out: ^[dynamic]Shading_Material
 		return ok
 	}
 	for m, i in materials {
+		if m.shader != 0 {
+			f: Shading_Flags
+			if m.side != .Front {
+				f += {.Two_Sided}
+			}
+			if blended(m) {
+				f += {.Blended}
+			}
+			if .Additive in m.flags {
+				f += {.Additive}
+			}
+			out[i] = {
+				opacity     = 1,
+				flags       = f,
+				shader      = m.shader,
+				params      = m.params,
+				shader_maps = m.shader_maps,
+			}
+			continue
+		}
 		f: Shading_Flags
 		if .Basic in m.flags {
 			f += {.Basic}
@@ -2533,6 +2605,7 @@ shading_materials :: proc(materials: []Material, out: ^[dynamic]Shading_Material
 			layer_slots   = layer_slots,
 			layer_textures = layer_textures,
 			shader        = m.shader,
+			params        = m.params,
 			shader_maps   = m.shader_maps,
 			projection_scale     = m.projection_scale if m.projection_scale > 0 else 1,
 			projection_sharpness = m.projection_sharpness if m.projection_sharpness > 0 else 4,

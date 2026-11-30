@@ -5,15 +5,12 @@ package o3d
 // compiles to SPIR-V and MSL for Vulkan 1.3 and Metal 3. A draw's push block
 // holds only the GPU addresses of what it reads (Push): its geometry's vertices
 // from its first one, the frame's tables, and its blocks (Draw_Block,
-// Material_Block, Frame_Block). The blocks hold the textures' and samplers'
-// handles, read at constant indices.
+// Material_Block, Frame_Block, plus Params / Custom_Textures for custom shaders).
+// The blocks hold the textures' and samplers' handles, read at constant indices.
 //
 // The shaders' struct declarations are written from the Odin structs
 // (`write_structs`), so the layouts have one source; each one compiled is
 // checked against oksl's layout of it (`push_check`).
-//
-// sdlgpu keeps shaders/o3d.vert and the rest, with their uniforms, until it
-// goes.
 
 import "base:runtime"
 import "core:fmt"
@@ -41,17 +38,21 @@ SAMPLER_FRAME :: Gpu_Sampler(0) // linear, clamped: the frame behind glass, the 
 // where it reads none. `verts` and `skin` are its geometry's from its
 // first vertex (gl_VertexID counts from there).
 Push :: struct {
-	verts:    u64, // Vertex
-	skin:     u64, // Skin_Vertex
-	deltas:   u64, // Morph_Delta: Geometries.morph_deltas
-	joints:   u64, // Mat4: the frame's joint table
-	rows:     u64, // Instance_Row: the frame's
-	draw:     u64, // Draw_Block
-	material: u64, // Material_Block
-	frame:    u64, // Frame_Block
-	sprites:  u64, // Sprite_Row: particles' rows
-	words:    u64, // u32: exact shapes' curves (Geometries.curve_words)
+	verts:           u64, // Vertex
+	skin:            u64, // Skin_Vertex
+	deltas:          u64, // Morph_Delta: Geometries.morph_deltas
+	joints:          u64, // Mat4: the frame's joint table
+	rows:            u64, // Instance_Row: the frame's
+	draw:            u64, // Draw_Block
+	material:        u64, // Material_Block
+	frame:           u64, // Frame_Block
+	sprites:         u64, // Sprite_Row: particles' rows
+	words:           u64, // u32: exact shapes' curves (Geometries.curve_words)
+	params:          u64, // Params (custom current)
+	params_opened:   u64, // Params (custom shutter-open)
+	custom_textures: u64, // Custom_Textures (custom fragment handles)
 }
+#assert(size_of(Push) == 104)
 
 @(private = "file")
 PUSH_GLSL :: `push O3d_Push {
@@ -65,18 +66,21 @@ PUSH_GLSL :: `push O3d_Push {
 	readonly Frame_Block* frame;
 	readonly Sprite_Row* sprites;
 	readonly uint* words;
+	readonly uint* params;
+	readonly uint* params_opened;
+	readonly uint* custom_textures;
 };
 `
 
 // The structs the push-block shaders read, in declaration order.
-@(private = "file", rodata)
+@(private, rodata)
 PUSH_STRUCTS := [?]typeid{Vertex, Skin_Vertex, Morph_Delta, Instance_Row, Sprite_Row, Draw_Block, Material_Block, Frame_Block}
 
-@(private = "file")
+@(private)
 VERTEX_PUSH_GLSL :: #load("shaders/push/o3d.vert", string)
-@(private = "file")
+@(private)
 FRAGMENT_PUSH_GLSL :: #load("shaders/push/o3d.frag", string)
-@(private = "file")
+@(private)
 DEPTH_PUSH_GLSL :: #load("shaders/push/o3d_depth.frag", string)
 
 // The variants' structs' declarations and push block, ahead of a stage.
@@ -84,6 +88,11 @@ DEPTH_PUSH_GLSL :: #load("shaders/push/o3d_depth.frag", string)
 write_structs :: proc(b: ^strings.Builder) {
 	write_struct_decls(b, PUSH_STRUCTS[:])
 	strings.write_string(b, PUSH_GLSL)
+}
+
+@(private)
+write_push_struct_decls :: proc(b: ^strings.Builder) {
+	write_struct_decls(b, PUSH_STRUCTS[:])
 }
 
 @(private = "file")
@@ -181,7 +190,7 @@ oksl_push_kind :: proc(field: ^runtime.Type_Info) -> oksl.Push_Field_Kind {
 	return .Value
 }
 
-@(private = "file")
+@(private)
 oksl_type_size :: proc(t: oksl.Type, structs: []oksl.Buffer_Struct_Info) -> int {
 	count := int(t.array) if t.array > 0 else 1
 	elem: int
@@ -240,12 +249,12 @@ push_check :: proc(m: ^oksl.Module, push: typeid, types: []typeid, bad: ^strings
 	}
 }
 
-// A variant in the push-block form (Programs.push).
+// A built-in variant in the push-block form.
 @(private)
 program_compile_push :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Program) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	x.key = key
-	vp, fp := vertex_prelude(key, true), fragment_prelude(key, true)
+	vp, fp := vertex_prelude(key), fragment_prelude(key)
 	fragment := DEPTH_PUSH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_PUSH_GLSL
 	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_PUSH_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
 	if !ok {

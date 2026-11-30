@@ -5,11 +5,13 @@ import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:mem"
+import "core:os"
 import "core:slice"
 import "core:thread"
 import "core:time"
 
 import curves "deps:ocurves"
+import "deps:oksl"
 
 import o3d ".."
 
@@ -130,14 +132,15 @@ run_case :: proc(
 	pool: ^thread.Pool,
 	width, height: int,
 	warmup, iters: int,
-) {
+	shaders: ^o3d.Shaders = nil,
+) -> u64 {
 	samples_us := make([]f64, iters)
 	defer delete(samples_us)
 
 	// Warmup allocates all internal scratch tables on Software and Scene.
 	pixels: []u8
 	for _ in 0 ..< warmup {
-		pixels = o3d.software_render(sw, scene, geos, nil, width, height, pool, textures)
+		pixels = o3d.software_render(sw, scene, geos, shaders, width, height, pool, textures)
 	}
 	digest := fnv1a64(pixels)
 
@@ -146,9 +149,9 @@ run_case :: proc(
 		t0 := time.tick_now()
 		if pool == nil {
 			no_allocations()
-			pixels = o3d.software_render(sw, scene, geos, nil, width, height, nil, textures)
+			pixels = o3d.software_render(sw, scene, geos, shaders, width, height, nil, textures)
 		} else {
-			pixels = o3d.software_render(sw, scene, geos, nil, width, height, pool, textures)
+			pixels = o3d.software_render(sw, scene, geos, shaders, width, height, pool, textures)
 		}
 		dt := time.tick_since(t0)
 		samples_us[i] = time.duration_microseconds(dt)
@@ -170,6 +173,250 @@ run_case :: proc(
 		max_us,
 		digest,
 	)
+	return digest
+}
+
+Wave_Params :: struct {
+	time:   f32,
+	amount: f32,
+	color:  [3]f32,
+	pad0:   f32,
+	pad1:   [4]f32,
+	pad2:   [4]f32,
+	pad3:   [2]f32,
+}
+#assert(size_of(Wave_Params) == 64)
+
+Pulse_Params :: struct {
+	time:  f32,
+	color: [3]f32,
+	pad1:  [4]f32,
+	pad2:  [4]f32,
+	pad3:  [4]f32,
+}
+#assert(size_of(Pulse_Params) == 64)
+
+WAVE_PARAMS_GLSL :: `
+	float time;
+	float amount;
+	vec3  color;
+	float pad0;
+	vec4  pad1;
+	vec4  pad2;
+	vec2  pad3;
+`
+
+PULSE_PARAMS_GLSL :: `
+	float time;
+	vec3  color;
+	vec4  pad1;
+	vec4  pad2;
+	vec4  pad3;
+`
+
+WAVE_DESC :: o3d.Shader_Desc {
+	params   = WAVE_PARAMS_GLSL,
+	position = `Vertex_Out position(Vertex_In v, Params p) {
+	Vertex_Out o = vertex_out(v);
+	float phase = p.time * 3.0 + v.position.y * 6.0;
+	o.position = v.position + v.normal * (p.amount * sin(phase));
+	o.normal = normalize(v.normal - vec3(0.0, p.amount * 6.0 * cos(phase), 0.0));
+	return o;
+}`,
+	surface  = `vec4 surface(Surface_In s, Params p) {
+	vec3 n = s.front_facing ? s.normal : -s.normal;
+	float lit = 0.35 + 0.65 * max(dot(n, normalize(vec3(0.4, 0.8, 1.0))), 0.0);
+	return vec4(p.color * lit + vec3(s.uv * 0.12, 0.0), 1.0);
+}`,
+}
+
+PULSE_DESC :: o3d.Shader_Desc {
+	params  = PULSE_PARAMS_GLSL,
+	surface = `vec4 surface(Surface_In s, Params p) {
+	vec2 d = s.uv - 0.5;
+	float r = length(d);
+	float w = 0.5 + 0.5 * sin(r * 28.0 - p.time * 4.0);
+	vec3 c = p.color * (0.3 + 0.7 * w) + vec3(s.uv.x * 0.15, s.uv.y * 0.15, 0.0);
+	return vec4(c, 1.0);
+}`,
+}
+
+SPARSE_PRELUDE :: `struct Vertex {
+	vec3 position;
+	vec3 normal;
+	vec2 uv;
+	vec2 uv1;
+	uint color;
+};
+struct Instance_Row {
+	vec4 model[4];
+	vec4 normal[3];
+	vec4 tint;
+	vec4 emissive;
+	vec4 opened[4];
+};
+struct Draw_Block {
+	mat4  view_proj;
+	mat4  opened_view_proj;
+	uvec4 skin;
+	uvec4 instance;
+	uvec4 morph_info;
+	uvec4 morph_bases;
+	vec4  morph_weights;
+	uvec4 opened_morph_info;
+	uvec4 opened_morph_bases;
+	vec4  opened_morph_weights;
+};
+`
+
+add_sparse_shader :: proc(shaders: ^o3d.Shaders, vert_src, frag_src: string, params_size: int) -> o3d.Shader_Id {
+	p, errs, ok := oksl.compile_pipeline(
+		{vertex = vert_src, fragment = frag_src, vertex_prelude = SPARSE_PRELUDE, fragment_prelude = SPARSE_PRELUDE},
+		o3d.shader_options({}, {layout = .Oplat}),
+	)
+	if !ok {
+		fmt.eprintfln("sparse compile error: %s", oksl.format_errors(errs, context.temp_allocator))
+		os.exit(1)
+	}
+	sh := o3d.Shader {
+		has_position = true,
+		params_size  = params_size,
+	}
+	sh.pipelines[.Main][0] = p
+	sh.varying_floats[.Main] = p.vertex.varying_floats
+	sh.corners[.Main] = o3d.corner_floats(p)
+	append(&shaders.list, sh)
+	return o3d.Shader_Id(len(shaders.list))
+}
+
+WAVE_VERT_SPARSE :: `struct Params {` + WAVE_PARAMS_GLSL + `};
+push O3d_Push {
+	readonly Vertex* verts;
+	readonly uint* _skin;
+	readonly uint* _deltas;
+	readonly uint* _joints;
+	readonly Instance_Row* rows;
+	readonly Draw_Block* draw;
+	readonly uint* _material;
+	readonly uint* _frame;
+	readonly uint* _sprites;
+	readonly uint* _words;
+	readonly Params* params;
+	readonly Params* params_opened;
+	readonly uint* _custom_textures;
+};
+out vec3 v_normal;
+out vec2 v_uv;
+void main() {
+	float phase = params[0].time * 3.0 + verts[gl_VertexID].position.y * 6.0;
+	vec3 pos = verts[gl_VertexID].position + verts[gl_VertexID].normal * (params[0].amount * sin(phase));
+	vec3 norm = normalize(verts[gl_VertexID].normal - vec3(0.0, params[0].amount * 6.0 * cos(phase), 0.0));
+	uint r = draw[0].instance.x + uint(gl_InstanceID);
+	mat4 model = mat4(rows[r].model[0], rows[r].model[1], rows[r].model[2], rows[r].model[3]);
+	mat3 norm_mat = mat3(rows[r].normal[0].xyz, rows[r].normal[1].xyz, rows[r].normal[2].xyz);
+	gl_Position = draw[0].view_proj * (model * vec4(pos, 1.0));
+	v_normal = norm_mat * norm;
+	v_uv = verts[gl_VertexID].uv;
+}
+`
+
+WAVE_FRAG_SPARSE :: `struct Params {` + WAVE_PARAMS_GLSL + `};
+push O3d_Push {
+	readonly Vertex* verts;
+	readonly uint* _skin;
+	readonly uint* _deltas;
+	readonly uint* _joints;
+	readonly Instance_Row* rows;
+	readonly Draw_Block* draw;
+	readonly uint* _material;
+	readonly uint* _frame;
+	readonly uint* _sprites;
+	readonly uint* _words;
+	readonly Params* params;
+	readonly Params* params_opened;
+	readonly uint* _custom_textures;
+};
+in vec3 v_normal;
+in vec2 v_uv;
+layout(location = 0) out vec4 o_light;
+void main() {
+	vec3 n = length(v_normal) > 0.0 ? normalize(v_normal) : vec3(0.0);
+	if (!gl_FrontFacing) {
+		n = -n;
+	}
+	float lit = 0.35 + 0.65 * max(dot(n, normalize(vec3(0.4, 0.8, 1.0))), 0.0);
+	o_light = vec4(params[0].color * lit + vec3(v_uv * 0.12, 0.0), 1.0);
+}
+`
+
+PULSE_VERT_SPARSE :: `struct Params {` + PULSE_PARAMS_GLSL + `};
+push O3d_Push {
+	readonly Vertex* verts;
+	readonly uint* _skin;
+	readonly uint* _deltas;
+	readonly uint* _joints;
+	readonly Instance_Row* rows;
+	readonly Draw_Block* draw;
+	readonly uint* _material;
+	readonly uint* _frame;
+	readonly uint* _sprites;
+	readonly uint* _words;
+	readonly Params* params;
+	readonly Params* params_opened;
+	readonly uint* _custom_textures;
+};
+out vec2 v_uv;
+void main() {
+	uint r = draw[0].instance.x + uint(gl_InstanceID);
+	mat4 model = mat4(rows[r].model[0], rows[r].model[1], rows[r].model[2], rows[r].model[3]);
+	gl_Position = draw[0].view_proj * (model * vec4(verts[gl_VertexID].position, 1.0));
+	v_uv = verts[gl_VertexID].uv;
+}
+`
+
+PULSE_FRAG_SPARSE :: `struct Params {` + PULSE_PARAMS_GLSL + `};
+push O3d_Push {
+	readonly Vertex* verts;
+	readonly uint* _skin;
+	readonly uint* _deltas;
+	readonly uint* _joints;
+	readonly Instance_Row* rows;
+	readonly Draw_Block* draw;
+	readonly uint* _material;
+	readonly uint* _frame;
+	readonly uint* _sprites;
+	readonly uint* _words;
+	readonly Params* params;
+	readonly Params* params_opened;
+	readonly uint* _custom_textures;
+};
+in vec2 v_uv;
+layout(location = 0) out vec4 o_light;
+void main() {
+	vec2 d = v_uv - 0.5;
+	float r = length(d);
+	float w = 0.5 + 0.5 * sin(r * 28.0 - params[0].time * 4.0);
+	vec3 c = params[0].color * (0.3 + 0.7 * w) + vec3(v_uv.x * 0.15, v_uv.y * 0.15, 0.0);
+	o_light = vec4(c, 1.0);
+}
+`
+
+bench_compile_shader :: proc(label: string, desc: o3d.Shader_Desc, formats: o3d.Shader_Formats) {
+	RUNS :: 5
+	samples_ms: [RUNS]f64
+	sum: f64
+	for r in 0 ..< RUNS {
+		shaders := o3d.Shaders{formats = formats}
+		t0 := time.tick_now()
+		id, errs := o3d.shader(&shaders, desc)
+		dt := time.duration_milliseconds(time.tick_since(t0))
+		assert(id != 0 && len(errs) == 0)
+		samples_ms[r] = dt
+		sum += dt
+		o3d.shaders_destroy(&shaders)
+	}
+	slice.sort(samples_ms[:])
+	fmt.printf("COMPILE %-28s  median=%6.2f ms  mean=%6.2f ms\n", label, samples_ms[RUNS / 2], sum / f64(RUNS))
 }
 
 main :: proc() {
@@ -398,6 +645,59 @@ main :: proc() {
 		append(&scene.draws, o3d.Draw{pt_id, o3d.compose(), pt_mat})
 
 		run_case("small_manim      (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
+	}
+
+	{
+		shaders: o3d.Shaders
+		defer o3d.shaders_destroy(&shaders)
+		wave_id, werrs := o3d.shader(&shaders, WAVE_DESC)
+		assert(wave_id != 0 && len(werrs) == 0)
+		wave_sp := add_sparse_shader(&shaders, WAVE_VERT_SPARSE, WAVE_FRAG_SPARSE, size_of(Wave_Params))
+		pulse_id, perrs := o3d.shader(&shaders, PULSE_DESC)
+		assert(pulse_id != 0 && len(perrs) == 0)
+		pulse_sp := add_sparse_shader(&shaders, PULSE_VERT_SPARSE, PULSE_FRAG_SPARSE, size_of(Pulse_Params))
+
+		geos: o3d.Geometries
+		defer o3d.geometries_destroy(&geos)
+		scene: o3d.Scene
+		defer o3d.scene_destroy(&scene)
+
+		sph := o3d.sphere(&geos, 0.9, 48, 24)
+		o3d.scene_clear(&scene)
+		wp := o3d.scene_params(&scene, Wave_Params{time = 1.25, amount = 0.08, color = {0.25, 0.72, 0.95}})
+		scene.camera = {position = {2.5, 2, 5}, target = {0, 0.5, 0}, fov = 45, near = 0.1, far = 50}
+		wm := o3d.MATERIAL_DEFAULT
+		wm.shader = wave_id
+		wm.params = wp
+		append(&scene.draws, o3d.Draw{sph, o3d.compose({0, 0.5, 0}), wm})
+		d_wave := run_case("small_custom_wave (1T,0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+
+		scene.draws.material[0].shader = wave_sp
+		d_wave_sp := run_case("small_custom_wave_sparse", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+		assert(d_wave == d_wave_sp, "wave full vs sparse digest mismatch")
+
+		o3d.scene_clear(&scene)
+		scene.camera = {position = {0, 0, 2}, target = {0, 0, 0}, fov = 45, near = 0.1, far = 50}
+		pm := o3d.MATERIAL_DEFAULT
+		pm.shader = pulse_id
+		pm.params = o3d.scene_params(&scene, Pulse_Params{time = 1.75, color = {0.95, 0.35, 0.55}})
+		append(&scene.draws, o3d.Draw{o3d.plane(&geos, 4.0, 3.0), o3d.compose({0, 0, 0}), pm})
+		d_pulse := run_case("small_custom_pulse(1T,0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+
+		scene.draws.material[0].shader = pulse_sp
+		d_pulse_sp := run_case("small_custom_pulse_sparse", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+		assert(d_pulse == d_pulse_sp, "pulse full vs sparse digest mismatch")
+	}
+
+	if len(os.args) > 1 && os.args[1] == "--compile" {
+		bench_compile_shader("pulse_4v_cpu", PULSE_DESC, {})
+		bench_compile_shader("pulse_4v_spirv", PULSE_DESC, {.SPIRV})
+		bench_compile_shader("pulse_4v_msl", PULSE_DESC, {.MSL})
+		bench_compile_shader("pulse_4v_spirv_msl", PULSE_DESC, {.SPIRV, .MSL})
+		bench_compile_shader("wave_8v_cpu", WAVE_DESC, {})
+		bench_compile_shader("wave_8v_spirv", WAVE_DESC, {.SPIRV})
+		bench_compile_shader("wave_8v_msl", WAVE_DESC, {.MSL})
+		bench_compile_shader("wave_8v_spirv_msl", WAVE_DESC, {.SPIRV, .MSL})
 	}
 }
 

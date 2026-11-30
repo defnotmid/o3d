@@ -23,8 +23,8 @@ env:
 #   $GITHUB_WORKSPACE/{o3d,oksl,ocurves,oicut,oplat}
 # All are pinned to tags. The core package (the software renderer, which
 # runs every shader in oksl) is tested with oksl's JIT and with its
-# interpreter; the GPU backends (oplatgpu/ on oplat, and sdlgpu/ until it
-# goes), the GPU parity check (tools/gpu_check), the benchmark and the demo
+# interpreter; the GPU backend (`oplatgpu/` on `oplat`), the GPU parity check
+# (`tools/gpu_check`), the benchmark and the demo are type-checked only, since
 # are type-checked only, since hosted runners have no GPU and `odin check`
 # needs no GPU library. GPU parity is run by hand on Vulkan and Metal.
 
@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oksl
-          ref: v0.1.19
+          ref: v0.1.20
           path: oksl
       - uses: actions/checkout@v4
         with:
@@ -95,15 +95,13 @@ jobs:
           # oksl's JIT covers x86-64 (AVX2) and arm64 (NEON, since v0.1.1).
           odin test . -collection:deps=.. -vet -strict-style -define:OKSL_JIT=false -out:build/o3d_test_vm
 
-      - name: Check the GPU backends, gpu_check, bench and demo
+      - name: Check the GPU backend, gpu_check, bench and demo
         run: |
           odin check oplatgpu -collection:deps=.. -no-entry-point -vet -strict-style
-          odin check sdlgpu -collection:deps=.. -no-entry-point -vet -strict-style
           odin check tools/gpu_check -collection:deps=.. -vet -strict-style
           odin check bench -collection:deps=.. -vet -strict-style
           odin check demo -collection:deps=.. -vet -strict-style
           # The other desktop target's compile (Windows needs an SDK to check).
           if [ "$RUNNER_OS" = Linux ]; then
             odin check oplatgpu -collection:deps=.. -no-entry-point -target:darwin_arm64
-            odin check sdlgpu -collection:deps=.. -no-entry-point -target:darwin_arm64
           fi

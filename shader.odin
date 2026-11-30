@@ -1,28 +1,25 @@
 package o3d
 
+// Custom materials: a single GLSL ES 3.0 authoring model (`Shader_Desc`)
+// compiled eagerly via oksl (`Layout.Oplat`) into 4 or 8 push-block pipeline
+// variants (`Main`, `Mirror`, plus `Shadow` and `Velocity` when `position` is
+// given) for both `oplatgpu` and the CPU software renderer.
+//
+// Shaders expose `Vertex_In` / `Vertex_Out` in `position(v, p)` (called twice
+// in the `Velocity` pass for shutter-open motion) and `Surface_In` in
+// `surface(s, p)`, returning straight linear RGBA. Per-draw parameters are
+// packed into raw Odin-layout bytes (`Param_Range`, `scene_params` /
+// `scene_pack_params`).
+
 import "base:runtime"
 import "core:fmt"
-import "core:mem"
+import "core:reflect"
+import "core:slice"
 import "core:strings"
 
 import "deps:oksl"
 
-// Custom materials, three.js's ShaderMaterial: a vertex and a fragment
-// shader in GLSL ES (three.js's GLSL 1 style with `attribute`, `varying`
-// and `gl_FragColor`, or GLSL 3 with `in` / `out`), compiled once by oksl to
-// SPIR-V and MSL for the GPU and to programs the software renderer runs,
-// and referred to by id like geometry. Each stage gets three.js's prefix as
-// an oksl prelude, made from the tables below: the built-in uniforms
-// (`BUILTINS`), the vertex attributes (`VERTEX_ATTRIBUTES`) and the GLSL 1
-// defines. A draw's uniforms are filled each frame: the built-ins at the
-// offsets found when the shader was compiled, the material's own by name
-// (`scene_uniforms`). The output is written as the shader leaves it (no
-// colour conversion, as three.js's ShaderMaterial); a transparent material
-// is blended over what is behind. The fragment prelude declares o3d's
-// functions a shader calls (`Prelude_Function`): the scene's shadows, tone
-// mapping, fog and output encoding.
-
-// 0 is the standard material.
+// 0 is the standard built-in material.
 Shader_Id :: distinct u32
 
 Shader_Stage :: enum u8 {
@@ -30,222 +27,73 @@ Shader_Stage :: enum u8 {
 	Fragment,
 }
 
-// The uniforms three.js declares for a ShaderMaterial, filled per draw;
-// `fragment` ones are declared in both stages. Its instance's (modelMatrix,
-// modelViewMatrix, normalMatrix, instanceColor and instanceId) come from
-// the frame's instance rows instead (INSTANCE_PRELUDE).
-Builtin :: enum u8 {
-	Projection_Matrix,
-	View_Matrix,
-	Camera_Position,
-	Is_Orthographic,
-	// The draw's first row in the frame's Instance_Rows, and 1 in the
-	// depth pass's tap toward the shutter's opening (the instances' models
-	// then), else 0.
-	Instance_Base,
-	Opened,
-	// `shadowAt`'s: the first shadow-casting light's view-projection, its
-	// map's size, bias, normal bias and 1 (0: no light casts), and where
-	// its light comes from (`Shadow.from`).
-	Shadow_Matrix,
-	Shadow_Params,
-	Shadow_From,
-	// `fogged`'s: the fog's linear colour; its kind (`Fog_Kind`), near, far
-	// and density (`fog_terms`).
-	Fog_Color,
-	Fog_Params,
+Shader_Pass :: enum u8 {
+	Main,
+	Mirror,
+	Shadow,
+	Velocity,
 }
 
-@(rodata)
-BUILTINS := [Builtin]struct {
-	name, type: string,
-	fragment:   bool,
-	// Declared only for these functions (none: always).
-	functions:  bit_set[Prelude_Function],
-} {
-	.Projection_Matrix = {"projectionMatrix", "mat4", false, {}},
-	.View_Matrix       = {"viewMatrix", "mat4", true, {}},
-	.Camera_Position   = {"cameraPosition", "vec3", true, {}},
-	.Is_Orthographic   = {"isOrthographic", "bool", true, {}},
-	.Instance_Base     = {"o3dInstanceBase", "uint", false, {}},
-	.Opened            = {"o3dOpened", "float", false, {}},
-	.Shadow_Matrix     = {"o3dShadowMatrix", "mat4", true, {.Shadow_At}},
-	.Shadow_Params     = {"o3dShadowParams", "vec4", true, {.Shadow_At}},
-	.Shadow_From       = {"o3dShadowFrom", "vec4", true, {.Shadow_At}},
-	.Fog_Color         = {"o3dFogColor", "vec3", true, {.Fogged}},
-	.Fog_Params        = {"o3dFogParams", "vec4", true, {.Fogged}},
-}
-
-// The functions the fragment prelude declares for a shader that calls them
-// (its source names them), with the built-ins they read, so a
-// ShaderMaterial can finish its colour as the standard material does:
-//
-//	gl_FragColor = linearToOutputTexel(vec4(fogged(toneMapping(c), worldPosition), a));
-//
-// A ShaderMaterial writes light, as three.js's does into its
-// EffectComposer's render target: the frame is tone mapped and encoded
-// after, whole, so `toneMapping` and `linearToOutputTexel` are as is (kept
-// for three.js's sources). three.js's names where it has the function.
-Prelude_Function :: enum u8 {
-	// `float shadowAt(vec3 worldPosition, vec3 worldNormal)` (SHADOW_PRELUDE).
-	Shadow_At,
-	// `vec3 toneMapping(vec3 color)`: as is (the frame's tone mapping comes
-	// after).
-	Tone_Mapping,
-	// `vec3 fogged(vec3 color, vec3 worldPosition)`: towards the scene's
-	// fog's colour by the distance from the camera, linear.
-	Fogged,
-	// `vec4 linearToOutputTexel(vec4 value)`: as is (light; the frame is
-	// encoded after).
-	Linear_To_Output,
-	// `vec4 sRGBTransferEOTF(vec4 value)`: a display (sRGB) colour as light,
-	// alpha as is: what a colour picked by eye is, to write it.
-	Srgb_To_Linear,
-}
-
-@(rodata)
-PRELUDE_FUNCTIONS := [Prelude_Function]struct {
-	name, glsl: string,
-} {
-	.Shadow_At        = {"shadowAt", SHADOW_PRELUDE},
-	.Tone_Mapping     = {"toneMapping", TONE_PRELUDE},
-	.Fogged           = {"fogged", FOG_PRELUDE},
-	.Linear_To_Output = {"linearToOutputTexel", OUTPUT_PRELUDE},
-	.Srgb_To_Linear   = {"sRGBTransferEOTF", SRGB_PRELUDE},
-}
-
-// The shadow map's sampler `shadowAt` reads (a channel of its own).
-SHADOW_SAMPLER :: "o3dShadowMap"
-
-// A fragment shader that calls `shadowAt(worldPosition, worldNormal)` gets
-// it: how lit the point is by the first shadow-casting light, 0 to 1, as
-// the standard material's shadows (shadow_factor: the normal bias, the
-// bias, three.js's PCF over 4 x 4 texels), so a ShaderMaterial receives
-// shadows (three.js's getShadow with lights: true). Its map takes the
-// first sampler channel; `shader_map` finds the shader's own by name.
-@(private = "file")
-SHADOW_PRELUDE :: `uniform sampler2D o3dShadowMap;
-float shadowAt(vec3 worldPosition, vec3 worldNormal) {
-	if (o3dShadowParams.w == 0.0) {
-		return 1.0;
-	}
-	vec3 p = worldPosition + normalize(worldNormal) * o3dShadowParams.z;
-	vec3 toward = o3dShadowFrom.xyz - p * o3dShadowFrom.w;
-	p -= (dot(toward, toward) > 0.0 ? normalize(toward) : vec3(0.0)) * o3dShadowParams.y;
-	vec4 c = o3dShadowMatrix * vec4(p, 1.0);
-	if (c.w <= 1e-6) {
-		return 1.0;
-	}
-	float u = c.x / c.w * 0.5 + 0.5;
-	float v = 0.5 - c.y / c.w * 0.5;
-	float z = c.z / c.w;
-	if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 || z < 0.0 || z > 1.0) {
-		return 1.0;
-	}
-	float size = o3dShadowParams.x;
-	float s = u * size - 0.5;
-	float t = v * size - 0.5;
-	float x0 = floor(s);
-	float y0 = floor(t);
-	float fx = s - x0;
-	float fy = t - y0;
-	float lit = 0.0;
-	for (int j = 0; j < 4; j++) {
-		float row = clamp(y0 - 1.0 + float(j), 0.0, size - 1.0);
-		float wy = j == 0 ? 1.0 - fy : (j == 3 ? fy : 1.0);
-		float acc = 0.0;
-		for (int i = 0; i < 4; i++) {
-			float col = clamp(x0 - 1.0 + float(i), 0.0, size - 1.0);
-			float wx = i == 0 ? 1.0 - fx : (i == 3 ? fx : 1.0);
-			// The texel's centre, rows from the top (the macro flips v).
-			float d = textureLod(o3dShadowMap, vec2((col + 0.5) / size, 1.0 - (row + 0.5) / size), 0.0).r;
-			acc += wx * (z >= d ? 1.0 : 0.0);
-		}
-		lit += wy * acc;
-	}
-	return lit / 9.0;
-}
-`
-
-// A render target's (three.js's): the frame's tone mapping comes after.
-@(private = "file")
-TONE_PRELUDE :: `vec3 toneMapping(vec3 color) {
-	return color;
-}
-`
-
-// The scene's fog as shaders/o3d.frag applies it, the terms resolved
-// (fog_terms).
-@(private = "file")
-FOG_PRELUDE :: `vec3 fogged(vec3 color, vec3 worldPosition) {
-	float dist = length(worldPosition - cameraPosition);
-	float f = 0.0;
-	if (o3dFogParams.x == 1.0) {
-		f = clamp((dist - o3dFogParams.y) / max(o3dFogParams.z - o3dFogParams.y, 1e-6), 0.0, 1.0);
-	} else if (o3dFogParams.x == 2.0) {
-		float d = o3dFogParams.w * dist;
-		f = clamp(1.0 - exp(-d * d), 0.0, 1.0);
-	}
-	return mix(color, o3dFogColor, f);
-}
-`
-
-// A render target's (three.js's, linear): the frame is encoded after.
-@(private = "file")
-OUTPUT_PRELUDE :: `vec4 linearToOutputTexel(vec4 value) {
-	return value;
-}
-`
-
-// three.js's, the sRGB curve exactly.
-@(private = "file")
-SRGB_PRELUDE :: `vec4 sRGBTransferEOTF(vec4 value) {
-	return vec4(mix(pow(value.rgb * 0.9478672986 + vec3(0.0521327014), vec3(2.4)), value.rgb * 0.0773993808, vec3(lessThanEqual(value.rgb, vec3(0.04045)))), value.a);
-}
-`
-
-// The vertex attributes a shader may read, where they are in a `Vertex`.
-Vertex_Attribute :: enum u8 {
+Shader_Section :: enum u8 {
+	Params,
+	Varyings,
 	Position,
-	Normal,
-	Uv,
+	Surface,
+	Textures,
 }
 
-@(rodata)
-VERTEX_ATTRIBUTES := [Vertex_Attribute]struct {
-	name, type: string,
-	offset:     uintptr,
-	components: int,
-} {
-	.Position = {"position", "vec3", offset_of(Vertex, position), 3},
-	.Normal   = {"normal", "vec3", offset_of(Vertex, normal), 3},
-	.Uv       = {"uv", "vec2", offset_of(Vertex, uv), 2},
-}
-
-// Varying floats a shader may pass per vertex (15 vec4s and a bit, beyond
-// what GLSL ES 3.0 guarantees).
+// Varying floats a shader may pass per vertex (16 vec4s).
 MAX_VARYING_FLOATS :: 64
+
+// Maximum custom fragment textures per shader (`Material.shader_maps`).
+SHADER_MAPS :: oksl.CHANNEL_COUNT
+
+// Custom material source strings (GLSL ES 3.0).
+Shader_Desc :: struct {
+	params:   string,   // GLSL struct body fields of `Params` (empty -> 0 parameter bytes)
+	varyings: string,   // optional shared declarations (`varying vec3 v_view; flat varying int v_face;`)
+	textures: []string, // declared fragment texture names (max SHADER_MAPS = 16)
+	position: string,   // optional: helpers + `Vertex_Out position(Vertex_In v, Params p)`
+	surface:  string,   // required: helpers + `vec4 surface(Surface_In s, Params p)`
+}
+
+// Reflected field of `Params` under Odin layout.
+Param_Field :: struct {
+	name:   string,
+	type:   oksl.Type,
+	offset: int,
+	size:   int,
+	count:  int, // 0 for non-arrays, > 0 for fixed arrays
+	stride: int, // array element stride (Odin layout)
+}
+
+// Byte slice in `Scene.param_bytes` (16-byte aligned offset).
+Param_Range :: struct {
+	offset: u32,
+	size:   u32,
+}
+
+// Named parameter value for dynamic hosts / tests (`scene_pack_params`).
+Param :: struct {
+	name:  string,
+	value: []f32, // column-major floats; int/uint converted per field type
+}
 
 // What the software renderer keeps of a vertex stage's record at each
 // corner of a triangle: the floats its fragment stage reads (by their
 // offsets in the record, in order), `flat` those taken from the first
-// corner as they are, the rest divided by w. The fragment reads them at
-// their offsets in the record, where `quad_values` puts them back.
+// corner as they are, the rest divided by w.
 Corner_Floats :: struct {
-	from:  [MAX_VARYING_FLOATS]u8,
-	flat:  bit_set[0 ..< MAX_VARYING_FLOATS],
-	count: int,
-	// The kept floats by kind (their indices in `from`): interpolated, and
-	// flat (the first corner's), for a pixel's to sweep each without a
-	// test.
+	from:         [MAX_VARYING_FLOATS]u8,
+	flat:         bit_set[0 ..< MAX_VARYING_FLOATS],
+	count:        int,
 	smooth:       [MAX_VARYING_FLOATS]u8,
 	flats:        [MAX_VARYING_FLOATS]u8,
 	smooth_count: int,
 	flat_count:   int,
 }
 
-// A pipeline's corner floats: its fragment stage's inputs (oksl lists the
-// ones it reads, at their vertex outputs' offsets).
+// A pipeline's corner floats: its fragment stage's inputs.
 corner_floats :: proc "contextless" (p: ^oksl.Pipeline) -> (c: Corner_Floats) {
 	for in_ in p.fragment.stage_inputs {
 		for k in 0 ..< type_floats(in_.type) * max(int(in_.type.array), 1) {
@@ -264,217 +112,152 @@ corner_floats :: proc "contextless" (p: ^oksl.Pipeline) -> (c: Corner_Floats) {
 	return
 }
 
-// A ShaderMaterial's textures: `Material.shader_maps`, one per oksl
-// channel (its `uniform sampler2D`s in declaration order).
-SHADER_MAPS :: oksl.CHANNEL_COUNT
+@(private = "file")
+type_floats :: proc "contextless" (t: oksl.Type) -> int {
+	return int(t.rows) * max(int(t.cols), 1)
+}
 
-// Why a shader cannot draw: oksl's diagnostics, or what o3d does not
-// provide. Values (a code and its operands); text only at the edge
-// (`shader_error_message`, `format_shader_errors`).
 Shader_Error_Code :: enum u8 {
 	None,
-	// oksl's diagnostic (`compile`: its position, code and operands).
 	Compile,
-	// The vertex stage samples a texture (`name`: the sampler).
-	Vertex_Sampler,
-	// A vertex attribute o3d does not provide (`name`).
-	Unknown_Attribute,
-	// The fragment stage writes no colour.
-	No_Colour,
-	// `n` varying floats, more than `m` (MAX_VARYING_FLOATS).
+	Missing_Surface,
+	Bad_Position_Signature,
+	Bad_Surface_Signature,
+	Reserved_Main,
+	Reserved_Name,
+	Varyings_Without_Position,
+	Varyings_Missing_Keyword,
+	Too_Many_Textures,
+	Bad_Texture_Name,
 	Too_Many_Varyings,
+	Bad_Params,
+	Push_Layout,
 }
 
 Shader_Error :: struct {
 	code:    Shader_Error_Code,
 	stage:   Shader_Stage,
+	section: Shader_Section,
+	line:    int,
+	col:     int,
 	compile: oksl.Error,
 	name:    string,
 	n, m:    i64,
 }
 
-// A shader error's text, without its stage and position.
+// A shader error's text, without its stage/section and position.
 shader_error_message :: proc(e: Shader_Error, allocator := context.allocator) -> string {
 	switch e.code {
 	case .None:
 		return ""
 	case .Compile:
 		return oksl.error_message(e.compile, allocator)
-	case .Vertex_Sampler:
-		return fmt.aprintf("sampler %s: o3d samples textures in fragment shaders only", e.name, allocator = allocator)
-	case .Unknown_Attribute:
-		return fmt.aprintf("attribute %s is not one o3d provides (position, normal, uv)", e.name, allocator = allocator)
-	case .No_Colour:
-		return fmt.aprintf("the shader writes no colour", allocator = allocator)
+	case .Missing_Surface:
+		return fmt.aprintf("custom shader requires `vec4 surface(Surface_In s, Params p)`", allocator = allocator)
+	case .Bad_Position_Signature:
+		return fmt.aprintf("vertex hook expects `Vertex_Out position(Vertex_In v, Params p)`", allocator = allocator)
+	case .Bad_Surface_Signature:
+		return fmt.aprintf("fragment hook expects `vec4 surface(Surface_In s, Params p)`", allocator = allocator)
+	case .Reserved_Main:
+		return fmt.aprintf("`main` is reserved; define `position` and `surface` instead", allocator = allocator)
+	case .Reserved_Name:
+		return fmt.aprintf("`%s` is reserved by o3d", e.name, allocator = allocator)
+	case .Varyings_Without_Position:
+		return fmt.aprintf("`varyings` requires a `position` function", allocator = allocator)
+	case .Varyings_Missing_Keyword:
+		return fmt.aprintf("each declaration in `varyings` must include `varying`", allocator = allocator)
+	case .Too_Many_Textures:
+		return fmt.aprintf("%d textures, more than o3d's %d", e.n, e.m, allocator = allocator)
+	case .Bad_Texture_Name:
+		return fmt.aprintf("invalid or duplicate texture name %q", e.name, allocator = allocator)
 	case .Too_Many_Varyings:
 		return fmt.aprintf("%d varying floats, more than o3d's %d", e.n, e.m, allocator = allocator)
+	case .Bad_Params:
+		return fmt.aprintf("invalid type in `params` (bool, pointers, and handles are disallowed)", allocator = allocator)
+	case .Push_Layout:
+		return fmt.aprintf("push block layout mismatch: %s", strings.trim_space(e.name), allocator = allocator)
 	}
 	return ""
 }
 
-// "Stage:line:col: message" lines (o3d's own: "Stage: message"), for printing.
+// Formatted error lines for printing.
 format_shader_errors :: proc(errors: []Shader_Error, allocator := context.allocator) -> string {
 	b := strings.builder_make(allocator)
 	for e in errors {
 		if e.code == .Compile {
-			strings.write_string(&b, oksl.format_errors({e.compile}, context.temp_allocator))
+			if e.line > 0 {
+				fmt.sbprintf(&b, "%v:%d:%d: %s\n", e.section, e.line, max(e.col, 1), oksl.error_message(e.compile, context.temp_allocator))
+			} else {
+				fmt.sbprintf(&b, "%v: %s\n", e.section, oksl.error_message(e.compile, context.temp_allocator))
+			}
 			continue
 		}
-		fmt.sbprintf(&b, "%v: %s\n", e.stage, shader_error_message(e, context.temp_allocator))
+		if e.line > 0 {
+			fmt.sbprintf(&b, "%v:%d: %s\n", e.section, e.line, shader_error_message(e, context.temp_allocator))
+		} else {
+			fmt.sbprintf(&b, "%v: %s\n", e.section, shader_error_message(e, context.temp_allocator))
+		}
 	}
 	return strings.to_string(b)
 }
 
-// A compiled shader and what its stages read, found once.
+// A compiled custom shader.
 Shader :: struct {
-	// Kept when it failed too: `errors`' operands are its strings.
-	pipeline:       ^oksl.Pipeline,
-	// Why it cannot draw (none: it can).
 	errors:         []Shader_Error,
-	// Per stage, each built-in's offset in its uniform block (-1: unused).
-	builtins:       [Shader_Stage][Builtin]i32,
-	// Each attribute's location (-1: unused).
-	attributes:     [Vertex_Attribute]i32,
-	// The varyings: floats per vertex, and what a triangle's corners keep
-	// of them.
-	varying_floats: int,
-	corners:        Corner_Floats,
-	// `shadowAt`'s map's channel (-1: the shader does not call it).
-	shadow_channel: i32,
-	// The frame's depth pass (shaders/o3d_depth.frag's Velocity entry's
-	// for a ShaderMaterial): its own vertex stage, run once more by a tap toward
-	// where its position was at the shutter's opening (its uniforms then,
-	// its position and normal then as twins), and DEPTH_FRAGMENT. Its
-	// built-ins' offsets (each tap's `block_stride` on), its attributes'
-	// and their twins' locations (-1: unused), where the tap's position is
-	// among its varyings, and the fragment's frame uniforms' offsets.
-	depth:            ^oksl.Pipeline,
-	depth_corners:    Corner_Floats,
-	depth_builtins:   [Builtin]i32,
-	depth_attributes: [Vertex_Attribute]i32,
-	depth_twins:      [2]i32,
-	depth_frame:      [2]i32,
+	has_position:   bool,
+	pipelines:      [Shader_Pass][2]^oksl.Pipeline, // [Main..Velocity][Mesh, Skinned]
+	varying_floats: [Shader_Pass]int,
+	corners:        [Shader_Pass]Corner_Floats,
+	params:         []Param_Field,
+	params_size:    int,
+	textures:       []string,
+	reads_shadow:   bool,
 }
-
-// The vertex stage's instance, after the built-ins and attributes: its
-// row (o3d.Instance_Row, as o3d.vert reads it) and three.js's names for
-// it. The shader's main runs inside o3d's, which first passes the
-// instance's colour and index on to the fragment stage (when it reads
-// them: INSTANCE_FRAGMENT). A view matrix is rigid (a camera's, or a
-// mirror's), so the model-view's normal matrix is the view's turn times
-// the model's normal matrix.
-@(private = "file")
-INSTANCE_PRELUDE :: `struct O3dInstanceRow {
-	vec4 m0;
-	vec4 m1;
-	vec4 m2;
-	vec4 m3;
-	vec4 n0;
-	vec4 n1;
-	vec4 n2;
-	vec4 o0;
-	vec4 o1;
-	vec4 o2;
-	vec4 o3;
-	vec4 tint;
-	vec4 emissive;
-};
-layout(std430) readonly buffer Instance_Rows {
-	O3dInstanceRow rows[];
-} o3dInstanceRows;
-O3dInstanceRow o3dRow() {
-	return o3dInstanceRows.rows[o3dInstanceBase + uint(gl_InstanceID)];
-}
-mat4 o3dModel() {
-	O3dInstanceRow r = o3dRow();
-	return o3dOpened > 0.5 ? mat4(r.o0, r.o1, r.o2, r.o3) : mat4(r.m0, r.m1, r.m2, r.m3);
-}
-mat3 o3dNormalMatrix() {
-	O3dInstanceRow r = o3dRow();
-	return mat3(r.n0.xyz, r.n1.xyz, r.n2.xyz);
-}
-#define modelMatrix o3dModel()
-#define modelViewMatrix (viewMatrix * o3dModel())
-#define normalMatrix (mat3(viewMatrix) * o3dNormalMatrix())
-#define instanceColor (o3dRow().tint.rgb)
-#define instanceId (o3dRow().tint.w)
-`
-
-// The fragment stage's instance colour and index, from the vertex stage's
-// main.
-@(private = "file")
-INSTANCE_FRAGMENT :: `flat in vec3 o3dInstanceColor;
-flat in float o3dInstanceId;
-#define instanceColor o3dInstanceColor
-#define instanceId o3dInstanceId
-`
-
-// The depth pass's vertex prelude after the shader's (DEPTH_FRAGMENT's
-// input, and the twins the tap reads), and its fragment: the depth, and
-// the velocity and nearness as shaders/o3d_depth.frag writes them.
-@(private = "file")
-DEPTH_VERTEX_PRELUDE :: `out vec4 o3dOpenedPosition;
-in vec3 o3dOpenPosition;
-in vec3 o3dOpenNormal;
-`
-
-@(private = "file")
-DEPTH_FRAGMENT :: `precision highp float;
-in vec4 o3dOpenedPosition;
-uniform vec4 o3dVelocityFrame;
-uniform float o3dVelocityOrtho;
-layout(location = 0) out float o3dDepth;
-layout(location = 1) out vec2 o3dVelocity;
-layout(location = 2) out float o3dNearness;
-void main() {
-	float z = gl_FragCoord.z;
-	o3dDepth = z;
-	vec3 o = o3dOpenedPosition.xyw;
-	o3dVelocity = vec2(0.0);
-	if (o.z > 1e-6) {
-		vec2 ndc = o.xy / o.z;
-		o3dVelocity = gl_FragCoord.xy - vec2((ndc.x * 0.5 + 0.5) * o3dVelocityFrame.x, (0.5 - ndc.y * 0.5) * o3dVelocityFrame.y);
-	}
-	float near = o3dVelocityFrame.z;
-	float far = o3dVelocityFrame.w;
-	float d = o3dVelocityOrtho > 0.5 ? far - z * (far - near) : near * far / (near + z * (far - near));
-	o3dNearness = -log(d);
-}
-`
 
 // The GPU code oksl compiles a shader to, beside the program the software
-// renderer runs: SPIR-V for Vulkan, MSL for Metal, DXBC for Direct3D 12.
+// renderer runs: SPIR-V for Vulkan, MSL for Metal.
 Shader_Format :: enum u8 {
 	SPIRV,
 	MSL,
-	DXBC,
 }
 Shader_Formats :: bit_set[Shader_Format; u8]
 
 // oksl's options for `formats`, `extra` beside.
 shader_options :: proc "contextless" (formats: Shader_Formats, extra := oksl.Options{}) -> oksl.Options {
 	o := extra
-	o.no_spirv, o.no_msl, o.dxbc = .SPIRV not_in formats, .MSL not_in formats, .DXBC in formats
+	o.no_spirv, o.no_msl = .SPIRV not_in formats, .MSL not_in formats
 	return o
 }
 
 Shaders :: struct {
 	generation: Generation, // of these contents, for the GPU's pipelines
-	// The GPU code each ShaderMaterial compiles to (currently `sdlgpu.shader_formats`);
-	// none when only the software renderer or `oplatgpu` draws. Set before the first shader.
-	formats: Shader_Formats,
-	list: [dynamic]Shader,
-	keys: map[string]Shader_Id,
+	// Set before calling `o3d.shader()` (`oplatgpu.shader_formats(&g)` or `{}` for CPU only).
+	formats:    Shader_Formats,
+	list:       [dynamic]Shader,
+	keys:       map[string]Shader_Id,
+	arena_strs: [dynamic]string,
 }
 
 shaders_destroy :: proc(s: ^Shaders) {
 	for &sh in s.list {
-		oksl.destroy_pipeline(sh.pipeline)
-		if sh.depth != nil {
-			oksl.destroy_pipeline(sh.depth)
+		for pass in Shader_Pass {
+			for g in 0 ..< 2 {
+				if sh.pipelines[pass][g] != nil {
+					oksl.destroy_pipeline(sh.pipelines[pass][g])
+				}
+			}
 		}
 		delete(sh.errors)
+		delete(sh.params)
+		for t in sh.textures {
+			delete(t)
+		}
+		delete(sh.textures)
 	}
+	for str in s.arena_strs {
+		delete(str)
+	}
+	delete(s.arena_strs)
 	for k in s.keys {
 		delete(k)
 	}
@@ -483,33 +266,28 @@ shaders_destroy :: proc(s: ^Shaders) {
 	s^ = {}
 }
 
-// The shader for these sources (`glsl3`: written in GLSL 3, three.js's
-// `glslVersion: THREE.GLSL3`, declaring its own output), compiled the first
-// time it is asked for. When it does not compile or reads what o3d does not
-// provide, `errors` says why (values kept with the shader: oksl's
-// diagnostics with their stage and position, or o3d's; text by
-// `format_shader_errors`) and
-// draws with it are left out, by both renderers; the id is the shader's
-// either way, so a broken one never stands in as the standard material.
-shader :: proc(s: ^Shaders, vertex, fragment: string, glsl3 := false) -> (id: Shader_Id, errors: []Shader_Error) {
+// Compiles `desc` once (deduplicated) into 4 (without `position`) or 8 (with
+// `position`) push-block pipelines for all geometries and passes. Broken
+// shaders keep a cached non-zero `Shader_Id` with `shader_get(s, id) == nil`
+// so draws referencing them are omitted cleanly.
+shader :: proc(s: ^Shaders, desc: Shader_Desc) -> (id: Shader_Id, errors: []Shader_Error) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	key := shader_key(vertex, fragment, glsl3)
+	key := shader_key(desc)
 	if found, ok := s.keys[key]; ok {
 		return found, s.list[found - 1].errors
 	}
 	generation_take(&s.generation)
-	append(&s.list, make_shader(vertex, fragment, glsl3, s.formats))
+	append(&s.list, make_shader(s, desc, s.formats))
 	id = Shader_Id(len(s.list))
 	s.keys[strings.clone(key)] = id
 	return id, s.list[id - 1].errors
 }
 
-// The shader for these sources if `shader` has made it, compiled or not
-// (`errors` says why not), without making it: only reads `s`, so a host
-// may look up under a shared lock and make under an exclusive one.
-shader_find :: proc(s: ^Shaders, vertex, fragment: string, glsl3 := false) -> (id: Shader_Id, errors: []Shader_Error, found: bool) {
+// Looks up a previously compiled shader by `desc` without mutating `s`
+// (safe under a shared read lock).
+shader_find :: proc(s: ^Shaders, desc: Shader_Desc) -> (id: Shader_Id, errors: []Shader_Error, found: bool) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	id, found = s.keys[shader_key(vertex, fragment, glsl3)]
+	id, found = s.keys[shader_key(desc)]
 	if !found {
 		return 0, nil, false
 	}
@@ -517,11 +295,26 @@ shader_find :: proc(s: ^Shaders, vertex, fragment: string, glsl3 := false) -> (i
 }
 
 @(private = "file")
-shader_key :: proc(vertex, fragment: string, glsl3: bool) -> string {
-	return strings.concatenate({vertex, "\x00", fragment, "\x01" if glsl3 else "\x00"}, context.temp_allocator)
+shader_key :: proc(desc: Shader_Desc) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, desc.params)
+	strings.write_byte(&b, 0)
+	strings.write_string(&b, desc.varyings)
+	strings.write_byte(&b, 0)
+	for t, i in desc.textures {
+		if i > 0 {
+			strings.write_byte(&b, 2)
+		}
+		strings.write_string(&b, t)
+	}
+	strings.write_byte(&b, 0)
+	strings.write_string(&b, desc.position)
+	strings.write_byte(&b, 0)
+	strings.write_string(&b, desc.surface)
+	return strings.to_string(b)
 }
 
-// The compiled shader, or nil (no such id, or it failed).
+// The compiled shader, or nil (no such id, or compilation failed).
 shader_get :: proc "contextless" (s: ^Shaders, id: Shader_Id) -> ^Shader {
 	if s == nil || id == 0 || int(id) > len(s.list) || len(s.list[id - 1].errors) > 0 {
 		return nil
@@ -529,380 +322,695 @@ shader_get :: proc "contextless" (s: ^Shaders, id: Shader_Id) -> ^Shader {
 	return &s.list[id - 1]
 }
 
-// The channel of the shader's `uniform sampler2D` named `name`: its index
-// in `Material.shader_maps` (-1: no such sampler). Found once, kept.
-shader_map :: proc "contextless" (s: ^Shaders, id: Shader_Id, name: string) -> int {
+shader_params :: proc "contextless" (s: ^Shaders, id: Shader_Id) -> []Param_Field {
 	sh := shader_get(s, id)
-	if sh == nil || sh.pipeline == nil {
+	return sh.params if sh != nil else nil
+}
+
+shader_params_size :: proc "contextless" (s: ^Shaders, id: Shader_Id) -> int {
+	sh := shader_get(s, id)
+	return sh.params_size if sh != nil else 0
+}
+
+shader_params_check :: proc(s: ^Shaders, id: Shader_Id, $T: typeid) -> bool {
+	sh := shader_get(s, id)
+	if sh == nil {
+		return false
+	}
+	ti := type_info_of(T)
+	if sh.params_size == 0 {
+		return ti.size == 0
+	}
+	if ti.size != sh.params_size {
+		return false
+	}
+	fields := reflect.struct_fields_zipped(T)
+	if len(fields) != len(sh.params) {
+		return false
+	}
+	for pf, i in sh.params {
+		f := fields[i]
+		if f.name != pf.name || int(f.offset) != pf.offset || f.type.size != pf.size {
+			return false
+		}
+	}
+	return true
+}
+
+shader_texture :: proc "contextless" (s: ^Shaders, id: Shader_Id, name: string) -> int {
+	sh := shader_get(s, id)
+	if sh == nil || name == "" {
 		return -1
 	}
-	for n, i in sh.pipeline.fragment.channel_names {
-		if n == name && n != "" {
+	for t, i in sh.textures {
+		if t == name {
 			return i
 		}
 	}
 	return -1
 }
 
-shader_module :: proc "contextless" (sh: ^Shader, stage: Shader_Stage) -> ^oksl.Module {
-	return sh.pipeline.vertex if stage == .Vertex else sh.pipeline.fragment
+// Returns true when a custom material (`id != 0`) refers to a compiled
+// shader and carries valid current (and optional opened) parameter ranges.
+shader_draw_valid :: proc "contextless" (
+	s: ^Shaders,
+	id: Shader_Id,
+	params: Param_Range,
+	param_len: int,
+	opened: Param_Range = {},
+	has_opened := false,
+) -> bool {
+	sh := shader_get(s, id)
+	if sh == nil || int(params.size) != sh.params_size {
+		return false
+	}
+	if sh.params_size > 0 && (params.offset & 15 != 0 || int(params.offset) + int(params.size) > param_len) {
+		return false
+	}
+	if has_opened {
+		if int(opened.size) != sh.params_size {
+			return false
+		}
+		if sh.params_size > 0 && (opened.offset & 15 != 0 || int(opened.offset) + int(opened.size) > param_len) {
+			return false
+		}
+	}
+	return true
 }
 
-@(private = "file")
-make_shader :: proc(vertex, fragment: string, glsl3: bool, formats: Shader_Formats) -> (sh: Shader) {
-	functions: bit_set[Prelude_Function]
-	for f in Prelude_Function {
-		if strings.contains(fragment, PRELUDE_FUNCTIONS[f].name) {
-			functions += {f}
-		}
-	}
-	instance := strings.contains(fragment, "instanceColor") || strings.contains(fragment, "instanceId")
-	p, errors, ok := oksl.compile_pipeline({vertex = vertex, fragment = fragment, vertex_prelude = prelude(.Vertex, glsl3, {}, instance), fragment_prelude = prelude(.Fragment, glsl3, functions, instance)}, shader_options(formats))
-	sh.pipeline = p
-	fail :: proc(sh: ^Shader, e: Shader_Error) {
-		sh.errors = make([]Shader_Error, 1)
-		sh.errors[0] = e
-	}
-	if !ok {
-		sh.errors = make([]Shader_Error, len(errors))
-		for e, i in errors {
-			stage := Shader_Stage.Vertex if e.pos.src == .Vertex || e.pos.src == .Vertex_Prelude else .Fragment
-			sh.errors[i] = {code = .Compile, stage = stage, compile = e}
-		}
+// Packs named `values` into Odin-layout parameter bytes `dst` (matching
+// `shader_params_size`). Unknown parameter names are ignored.
+shader_pack_params :: proc(s: ^Shaders, id: Shader_Id, dst: []u8, values: ..Param) {
+	sh := shader_get(s, id)
+	if sh == nil || sh.params_size == 0 || len(dst) < sh.params_size {
 		return
 	}
-	sh.attributes = {.Position = -1, .Normal = -1, .Uv = -1}
-	sh.shadow_channel = -1
-	for n, i in p.fragment.channel_names {
-		if n == SHADOW_SAMPLER {
-			sh.shadow_channel = i32(i)
-		}
-	}
-	for &offsets, stage in sh.builtins {
-		m := shader_module(&sh, stage)
-		if stage == .Vertex && m.num_samplers > 0 {
-			fail(&sh, {code = .Vertex_Sampler, stage = .Vertex, name = m.channel_names[0]})
-			return
-		}
-		for b in Builtin {
-			offset, _, found := oksl.uniform_offset(m, BUILTINS[b].name)
-			offsets[b] = i32(offset) if found else -1
-		}
-	}
-	inputs: for v in p.vertex.stage_inputs {
-		for a in Vertex_Attribute {
-			if v.name == VERTEX_ATTRIBUTES[a].name {
-				sh.attributes[a] = i32(v.location)
-				continue inputs
-			}
-		}
-		fail(&sh, {code = .Unknown_Attribute, stage = .Vertex, name = v.name})
-		return
-	}
-	if len(p.fragment.stage_outputs) == 0 {
-		fail(&sh, {code = .No_Colour, stage = .Fragment})
-		return
-	}
-	sh.varying_floats = p.vertex.varying_floats
-	if sh.varying_floats > MAX_VARYING_FLOATS {
-		fail(&sh, {code = .Too_Many_Varyings, stage = .Vertex, n = i64(sh.varying_floats), m = MAX_VARYING_FLOATS})
-		return
-	}
-	sh.corners = corner_floats(p)
-	// The depth pass's: what compiled above compiles here too, with the tap.
-	taps := []oksl.Tap{{position = "o3dOpenedPosition", attributes = {{"position", "o3dOpenPosition"}, {"normal", "o3dOpenNormal"}}}}
-	vertex_prelude := strings.concatenate({prelude(.Vertex, glsl3, {}, false), DEPTH_VERTEX_PRELUDE}, context.temp_allocator)
-	d, depth_errors, depth_ok := oksl.compile_pipeline({vertex = vertex, fragment = DEPTH_FRAGMENT, vertex_prelude = vertex_prelude}, shader_options(formats, {taps = taps}))
-	sh.depth = d
-	if !depth_ok {
-		sh.errors = make([]Shader_Error, len(depth_errors))
-		for e, i in depth_errors {
-			sh.errors[i] = {code = .Compile, stage = .Vertex, compile = e}
-		}
-		return
-	}
-	sh.depth_corners = corner_floats(d)
-	for b in Builtin {
-		offset, _, found := oksl.uniform_offset(d.vertex, BUILTINS[b].name)
-		sh.depth_builtins[b] = i32(offset) if found else -1
-	}
-	sh.depth_attributes, sh.depth_twins = {.Position = -1, .Normal = -1, .Uv = -1}, {-1, -1}
-	for v in d.vertex.stage_inputs {
-		switch v.name {
-		case "o3dOpenPosition":
-			sh.depth_twins[0] = i32(v.location)
-		case "o3dOpenNormal":
-			sh.depth_twins[1] = i32(v.location)
-		case:
-			for a in Vertex_Attribute {
-				if v.name == VERTEX_ATTRIBUTES[a].name {
-					sh.depth_attributes[a] = i32(v.location)
-				}
-			}
-		}
-	}
-	for name, k in ([2]string{"o3dVelocityFrame", "o3dVelocityOrtho"}) {
-		offset, _, found := oksl.uniform_offset(d.fragment, name)
-		sh.depth_frame[k] = i32(offset) if found else -1
-	}
-	return
-}
-
-// three.js's prefix for a ShaderMaterial stage, with the functions the
-// shader calls; `instance`: its fragment stage reads its instance's colour
-// or index.
-@(private = "file")
-prelude :: proc(stage: Shader_Stage, glsl3: bool, functions: bit_set[Prelude_Function], instance: bool) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, "precision highp float;\nprecision highp int;\n")
-	if stage == .Vertex {
-		strings.write_string(&b, "#define attribute in\n#define varying out\n")
-	} else {
-		strings.write_string(&b, "#define varying in\n")
-		if !glsl3 {
-			strings.write_string(&b, "layout(location = 0) out highp vec4 pc_fragColor;\n#define gl_FragColor pc_fragColor\n")
-		}
-	}
-	strings.write_string(&b, "#define texture2D texture\n#define texture2DLodEXT textureLod\n#define texture2DProj textureProj\n")
-	if stage == .Fragment {
-		// three.js's uv runs up the image (flipY); o3d's images and the
-		// GPU's sampling run down it.
-		strings.write_string(&b, "#define texture(s, c) texture(s, vec2((c).x, 1.0 - (c).y))\n")
-		strings.write_string(&b, "#define textureLod(s, c, l) textureLod(s, vec2((c).x, 1.0 - (c).y), l)\n")
-		strings.write_string(&b, "#define texelFetch(s, p, l) texelFetch(s, ivec2((p).x, textureSize(s, l).y - 1 - (p).y), l)\n")
-	}
-	for row in BUILTINS {
-		if (stage == .Vertex || row.fragment) && (row.functions == {} || row.functions & functions != {}) {
-			fmt.sbprintf(&b, "uniform %s %s;\n", row.type, row.name)
-		}
-	}
-	for f in functions {
-		strings.write_string(&b, PRELUDE_FUNCTIONS[f].glsl)
-	}
-	if stage == .Vertex {
-		for row in VERTEX_ATTRIBUTES {
-			fmt.sbprintf(&b, "in %s %s;\n", row.type, row.name)
-		}
-		strings.write_string(&b, INSTANCE_PRELUDE)
-		if instance {
-			strings.write_string(&b, "flat out vec3 o3dInstanceColor;\nflat out float o3dInstanceId;\n")
-		}
-		strings.write_string(&b, "void o3dMain();\nvoid main() {\n")
-		if instance {
-			strings.write_string(&b, "\tO3dInstanceRow r = o3dRow();\n\to3dInstanceColor = r.tint.rgb;\n\to3dInstanceId = r.tint.w;\n")
-		}
-		strings.write_string(&b, "\to3dMain();\n}\n#define main o3dMain\n")
-	} else if instance {
-		strings.write_string(&b, INSTANCE_FRAGMENT)
-	}
-	return strings.to_string(b)
-}
-
-@(private = "file")
-type_floats :: proc "contextless" (t: oksl.Type) -> int {
-	return int(t.rows) * max(int(t.cols), 1)
-}
-
-// ---- uniforms per frame -----------------------------------------------------------------
-
-// The frame's uniform blocks: per draw and stage, where its block starts in
-// `bytes` (-1: no shader, or the stage reads no uniforms). The GPU pushes
-// these bytes; the software renderer runs the programs on them.
-Shader_Blocks :: struct {
-	bytes: [dynamic]u8,
-	at:    [dynamic][Shader_Stage]i32,
-}
-
-shader_blocks_destroy :: proc(b: ^Shader_Blocks) {
-	delete(b.bytes)
-	delete(b.at)
-	b^ = {}
-}
-
-// Fills every custom draw's blocks: the built-ins its stages read (the
-// first of the frame's `shadows` for `shadowAt`), then the material's
-// uniforms by name. `rows` are the draws' instance rows
-// (Expanded_Draws.draw_rows). `eye` (the camera's position when nil) is
-// cameraPosition: the mirror's pass draws through its image.
-shader_blocks :: proc(scene: ^Scene, shaders: ^Shaders, rows: []Instance_Range, view, proj: Mat4, shadows: []Shadow, out: ^Shader_Blocks, eye: Maybe(Vec3) = nil) {
-	n := len(scene.draws)
-	clear(&out.bytes)
-	table_grow_non_zero(&out.at, n)
-	materials := scene_materials(scene)
-	for m, i in materials {
-		out.at[i] = {.Vertex = -1, .Fragment = -1}
-		sh := shader_get(shaders, m.shader)
-		if sh == nil {
-			continue
-		}
-		values := builtin_values(scene, rows[i].first, view, proj, eye.? or_else scene.camera.position, shadows)
-		for stage in Shader_Stage {
-			mod := shader_module(sh, stage)
-			if mod.block_size == 0 {
+	for v in values {
+		for pf in sh.params {
+			if pf.name != v.name {
 				continue
 			}
-			at := len(out.bytes)
-			table_grow(&out.bytes, at + mod.block_size)
-			out.at[i][stage] = i32(at)
-			write_builtins(out.bytes[at:], sh.builtins[stage], &values)
-			write_uniforms(scene, mod, out.bytes[at:], m.uniforms)
-		}
-	}
-}
-
-// The frame's depth pass's blocks (Shader.depth's): the vertex stage's
-// environment now, then at the shutter's opening (the instances' models
-// and the camera then, each as now when it has none, and the uniforms
-// given then over the ones now), and the fragment's frame (`width x
-// height` through the scene's camera).
-depth_blocks :: proc(scene: ^Scene, shaders: ^Shaders, rows: []Instance_Range, view, proj, opened_view, opened_proj: Mat4, width, height: int, shadows: []Shadow, out: ^Shader_Blocks) {
-	n := len(scene.draws)
-	clear(&out.bytes)
-	table_grow_non_zero(&out.at, n)
-	materials := scene_materials(scene)
-	c := scene.camera
-	opened_eye := (opened_camera(c) or_else c).position
-	near := c.near if c.near > 0 else 0.1
-	far := c.far if c.far > near else near * 1e4
-	for m, i in materials {
-		out.at[i] = {.Vertex = -1, .Fragment = -1}
-		sh := shader_get(shaders, m.shader)
-		if sh == nil || sh.depth == nil {
-			continue
-		}
-		vm, fm := sh.depth.vertex, sh.depth.fragment
-		if vm.block_size > 0 {
-			at := len(out.bytes)
-			table_grow(&out.bytes, at + vm.block_size)
-			out.at[i][.Vertex] = i32(at)
-			block := out.bytes[at:]
-			now := builtin_values(scene, rows[i].first, view, proj, c.position, shadows)
-			write_builtins(block, sh.depth_builtins, &now)
-			write_uniforms(scene, vm, block, m.uniforms)
-			then := builtin_values(scene, rows[i].first, opened_view, opened_proj, opened_eye, shadows)
-			then.opened = 1
-			for tap in 1 ..= vm.taps {
-				env := block[tap * vm.block_stride:]
-				write_builtins(env, sh.depth_builtins, &then)
-				// Those given at the opening over the ones now.
-				write_uniforms(scene, vm, env, m.uniforms)
-				if r, ok := scene_draw_opened_uniforms(scene, i); ok {
-					write_uniforms(scene, vm, env, r)
+			comps := pf.size / 4
+			n := min(len(v.value), comps)
+			words := ([^]u32)(raw_data(dst[pf.offset:]))[:comps]
+			switch pf.type.base {
+			case .Float:
+				fwords := ([^]f32)(raw_data(dst[pf.offset:]))[:comps]
+				for k in 0 ..< n {
+					fwords[k] = v.value[k]
 				}
+			case .Int:
+				iwords := ([^]i32)(raw_data(dst[pf.offset:]))[:comps]
+				for k in 0 ..< n {
+					iwords[k] = i32(v.value[k])
+				}
+			case .Uint:
+				for k in 0 ..< n {
+					words[k] = u32(v.value[k])
+				}
+			case .Bool, .Struct, .Void, .Sampler, .Image, .Texture, .Sampler_Handle:
 			}
 		}
-		if fm.block_size > 0 {
-			at := len(out.bytes)
-			table_grow(&out.bytes, at + fm.block_size)
-			out.at[i][.Fragment] = i32(at)
-			if o := sh.depth_frame[0]; o >= 0 {
-				put(out.bytes[at + int(o):], [4]f32{f32(width), f32(height), near, far})
+	}
+}
+
+@(private = "file")
+VALID_BUILTIN_VARYINGS := [?]string{"v_world", "v_normal", "v_color", "v_instance_id", "v_instance_color", "v_uv", "v_uv1"}
+
+@(private = "file")
+is_reserved_varying :: proc(name: string) -> bool {
+	if name == "v_opened" {
+		return true
+	}
+	for bn in VALID_BUILTIN_VARYINGS {
+		if name == bn {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+is_valid_glsl_ident :: proc(name: string) -> bool {
+	if len(name) == 0 || name == "_unused" || strings.has_prefix(name, "gl_") {
+		return false
+	}
+	for r, i in name {
+		alpha := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+		digit := r >= '0' && r <= '9'
+		if i == 0 && !alpha {
+			return false
+		}
+		if !alpha && !digit {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+write_custom_struct_and_push :: proc(b: ^strings.Builder, params: string, textures: []string) {
+	has_params := strings.trim_space(params) != ""
+	strings.write_string(b, "struct Params {\n#line 100001\n")
+	if has_params {
+		strings.write_string(b, params)
+		strings.write_byte(b, '\n')
+	}
+	strings.write_string(b, "#line 200001\n")
+	if !has_params {
+		strings.write_string(b, "\tuint _unused;\n")
+	}
+	strings.write_string(b, "};\nstruct Custom_Textures {\n")
+	if len(textures) == 0 {
+		strings.write_string(b, "\tuint _unused;\n")
+	} else {
+		for t in textures {
+			fmt.sbprintf(b, "\ttexture2D %s;\n", t)
+		}
+	}
+	strings.write_string(b, `};
+push O3d_Push {
+	readonly Vertex* verts;
+	readonly Skin_Vertex* skin;
+	readonly Morph_Delta* deltas;
+	readonly mat4* joints;
+	readonly Instance_Row* rows;
+	readonly Draw_Block* draw;
+	readonly Material_Block* material;
+	readonly Frame_Block* frame;
+	readonly Sprite_Row* sprites;
+	readonly uint* words;
+	readonly Params* params;
+	readonly Params* params_opened;
+	readonly Custom_Textures* custom_textures;
+};
+`)
+}
+
+@(private = "file")
+VERTEX_TYPES_GLSL :: `struct Vertex_In {
+	vec3  position;
+	vec3  normal;
+	vec2  uv;
+	vec2  uv1;
+	vec4  color;
+	uint  vertex_id;
+	uint  instance_id;
+	vec3  instance_color;
+	mat4  model;
+	mat3  normal_matrix;
+	mat4  view;
+	mat4  proj;
+	mat4  view_proj;
+	vec3  camera_pos;
+	bool  orthographic;
+};
+struct Vertex_Out {
+	vec3 position;
+	vec3 normal;
+	vec4 clip_position;
+	bool use_clip;
+};
+Vertex_Out vertex_out(Vertex_In v) {
+	return Vertex_Out(v.position, v.normal, vec4(0.0), false);
+}
+`
+
+@(private = "file")
+FRAGMENT_PRELUDE_GLSL :: `in vec3 v_world;
+in vec3 v_normal;
+in vec4 v_color;
+flat in uint v_instance_id;
+flat in vec3 v_instance_color;
+in vec2 v_uv;
+in vec2 v_uv1;
+layout(location = 0) out vec4 o_light;
+struct Surface_In {
+	vec3  world_pos;
+	vec3  normal;
+	vec2  uv;
+	vec2  uv1;
+	vec4  color;
+	bool  front_facing;
+	vec4  frag_coord;
+	uint  instance_id;
+	vec3  instance_color;
+	vec3  camera_pos;
+	vec3  view_dir;
+	mat4  view;
+	mat4  proj;
+	mat4  view_proj;
+	bool  orthographic;
+	vec2  resolution;
+};
+vec3 srgb_to_linear(vec3 c) {
+	return linear_rgb(c);
+}
+vec4 srgb_to_linear(vec4 c) {
+	return vec4(linear_rgb(c.rgb), c.a);
+}
+`
+
+@(private = "file")
+FRAGMENT_HELPERS_GLSL :: `#define tex(name) (custom_textures[0].name)
+vec4 tex_sample(texture2D t, vec2 uv) {
+	return texture(t, frame[0].map_sampler, vec2(uv.x, 1.0 - uv.y));
+}
+vec4 tex_sample_lod(texture2D t, vec2 uv, float lod) {
+	return textureLod(t, frame[0].map_sampler, vec2(uv.x, 1.0 - uv.y), lod);
+}
+vec4 tex_sample_grad(texture2D t, vec2 uv, vec2 dx, vec2 dy) {
+	return textureGrad(t, frame[0].map_sampler, vec2(uv.x, 1.0 - uv.y), vec2(dx.x, -dx.y), vec2(dy.x, -dy.y));
+}
+vec4 tex_fetch(texture2D t, ivec2 p, int lod) {
+	return texelFetch(t, ivec2(p.x, textureSize(t, lod).y - 1 - p.y), lod);
+}
+ivec2 tex_size(texture2D t, int lod) {
+	return textureSize(t, lod);
+}
+float o3d_shadow_factor(texture2D map, mat4 m, vec4 params, vec4 from, vec3 world, vec3 normal) {
+	if (params.x <= 0.0) {
+		return 1.0;
+	}
+	vec3 p = world + normal * params.z;
+	vec3 toward = from.xyz - p * from.w;
+	float len2 = dot(toward, toward);
+	p -= (len2 > 0.0 ? toward * inversesqrt(len2) : vec3(0.0)) * params.y;
+	vec4 c = m * vec4(p, 1.0);
+	if (c.w <= 1e-6) {
+		return 1.0;
+	}
+	float inv_w = 1.0 / c.w;
+	float u = c.x * inv_w * 0.5 + 0.5;
+	float v = 0.5 - c.y * inv_w * 0.5;
+	float z = c.z * inv_w;
+	if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 || z < 0.0 || z > 1.0) {
+		return 1.0;
+	}
+	int size = int(params.x);
+	float s = u * float(size) - 0.5;
+	float t = v * float(size) - 0.5;
+	float x0 = floor(s);
+	float y0 = floor(t);
+	float fx = s - x0;
+	float fy = t - y0;
+	float lit = 0.0;
+	for (int j = 0; j < 4; j++) {
+		int row = clamp(int(y0) - 1 + j, 0, size - 1);
+		float wy = j == 0 ? 1.0 - fy : (j == 3 ? fy : 1.0);
+		float acc = 0.0;
+		for (int i = 0; i < 4; i++) {
+			int col = clamp(int(x0) - 1 + i, 0, size - 1);
+			float wx = i == 0 ? 1.0 - fx : (i == 3 ? fx : 1.0);
+			float depth = textureLod(map, frame[0].nearest_sampler, (vec2(float(col), float(row)) + 0.5) / float(size), 0.0).r;
+			acc += wx * (z >= depth ? 1.0 : 0.0);
+		}
+		lit += wy * acc;
+	}
+	return lit / 9.0;
+}
+float shadow_at(int index, vec3 world_pos, vec3 world_normal) {
+	vec3 n = length(world_normal) > 0.0 ? normalize(world_normal) : vec3(0.0);
+	switch (index) {
+	case 0: return o3d_shadow_factor(frame[0].shadow_maps[0], frame[0].shadow_matrix[0], frame[0].shadow_params[0], frame[0].shadow_from[0], world_pos, n);
+	case 1: return o3d_shadow_factor(frame[0].shadow_maps[1], frame[0].shadow_matrix[1], frame[0].shadow_params[1], frame[0].shadow_from[1], world_pos, n);
+	case 2: return o3d_shadow_factor(frame[0].shadow_maps[2], frame[0].shadow_matrix[2], frame[0].shadow_params[2], frame[0].shadow_from[2], world_pos, n);
+	case 3: return o3d_shadow_factor(frame[0].shadow_maps[3], frame[0].shadow_matrix[3], frame[0].shadow_params[3], frame[0].shadow_from[3], world_pos, n);
+	}
+	return 1.0;
+}
+float shadow_at(vec3 world_pos, vec3 world_normal) {
+	vec3 n = length(world_normal) > 0.0 ? normalize(world_normal) : vec3(0.0);
+	float m = 1.0;
+	m *= o3d_shadow_factor(frame[0].shadow_maps[0], frame[0].shadow_matrix[0], frame[0].shadow_params[0], frame[0].shadow_from[0], world_pos, n);
+	m *= o3d_shadow_factor(frame[0].shadow_maps[1], frame[0].shadow_matrix[1], frame[0].shadow_params[1], frame[0].shadow_from[1], world_pos, n);
+	m *= o3d_shadow_factor(frame[0].shadow_maps[2], frame[0].shadow_matrix[2], frame[0].shadow_params[2], frame[0].shadow_from[2], world_pos, n);
+	m *= o3d_shadow_factor(frame[0].shadow_maps[3], frame[0].shadow_matrix[3], frame[0].shadow_params[3], frame[0].shadow_from[3], world_pos, n);
+	return m;
+}
+vec3 fogged(vec3 color, vec3 world_pos) {
+	float f = 0.0;
+	if (frame[0].fog.z > 0.0) {
+		float d = frame[0].fog.z * length(world_pos - frame[0].eye.xyz);
+		f = clamp(1.0 - exp(-d * d), 0.0, 1.0);
+	} else if (frame[0].fog.y > frame[0].fog.x) {
+		float dist = length(world_pos - frame[0].eye.xyz);
+		f = clamp((dist - frame[0].fog.x) / max(frame[0].fog.y - frame[0].fog.x, 1e-6), 0.0, 1.0);
+	}
+	return mix(color, frame[0].fog_color.rgb, f);
+}
+`
+
+@(private = "file")
+MIRROR_RUN_HELPER_GLSL :: `vec4 o3d_mirror_run_of(vec3 world, vec4 color) {
+	vec3 n = frame[0].clip_plane.xyz;
+	float h = max(dot(n, world) + frame[0].clip_plane.w, 0.0);
+	float below = -(dot(n, frame[0].eye.xyz) + frame[0].clip_plane.w);
+	float run = length(world - frame[0].eye.xyz) * h / max(h + below, 1e-6);
+	return vec4(run * color.a, color.a, 0.0, color.a);
+}
+`
+
+@(private = "file")
+compile_variant :: proc(s: ^Shaders, desc: Shader_Desc, pass: Shader_Pass, skinned: bool, formats: Shader_Formats) -> (p: ^oksl.Pipeline, raw_errs: []Shader_Error, ok: bool) {
+	has_pos := strings.trim_space(desc.position) != ""
+
+	vp := strings.builder_make(context.temp_allocator)
+	strings.write_string(&vp, O3D_COMMON)
+	fmt.sbprintf(&vp, "#define GEOMETRY %d\n", 1 if skinned else 0)
+	vpass := 1 if pass == .Shadow else (2 if pass == .Velocity else 0)
+	fmt.sbprintf(&vp, "#define PASS %d\n", vpass)
+	strings.write_string(&vp, "#define CUSTOM_MATERIAL 1\n")
+	if has_pos {
+		strings.write_string(&vp, "#define CUSTOM_POSITION 1\n")
+	}
+	write_push_struct_decls(&vp)
+	strings.write_string(&vp, VERTEX_TYPES_GLSL)
+
+	vs := strings.builder_make(context.temp_allocator)
+	write_custom_struct_and_push(&vs, desc.params, desc.textures)
+	if strings.trim_space(desc.varyings) != "" {
+		strings.write_string(&vs, "#define varying out\n#line 50001\n")
+		strings.write_string(&vs, desc.varyings)
+		strings.write_string(&vs, "\n#undef varying\n")
+	}
+	if has_pos {
+		strings.write_string(&vs, "#line 1\n")
+		strings.write_string(&vs, desc.position)
+		strings.write_byte(&vs, '\n')
+	}
+	strings.write_string(&vs, "#line 300001\n")
+	strings.write_string(&vs, VERTEX_PUSH_GLSL)
+
+	fp := strings.builder_make(context.temp_allocator)
+	strings.write_string(&fp, O3D_COMMON)
+	write_push_struct_decls(&fp)
+	if pass == .Main || pass == .Mirror {
+		strings.write_string(&fp, FRAGMENT_PRELUDE_GLSL)
+		if pass == .Mirror {
+			strings.write_string(&fp, "layout(location = 1) out vec4 o_run;\n")
+		}
+	}
+
+	fs := strings.builder_make(context.temp_allocator)
+	write_custom_struct_and_push(&fs, desc.params, desc.textures)
+	if pass == .Shadow || pass == .Velocity {
+		fmt.sbprintf(&fs, "#define ENTRY %d\n#line 300001\n", 7 if pass == .Velocity else 6)
+		strings.write_string(&fs, DEPTH_PUSH_GLSL)
+	} else {
+		strings.write_string(&fs, FRAGMENT_HELPERS_GLSL)
+		if pass == .Mirror {
+			strings.write_string(&fs, MIRROR_RUN_HELPER_GLSL)
+		}
+		if strings.trim_space(desc.varyings) != "" {
+			strings.write_string(&fs, "#define varying in\n#line 50001\n")
+			strings.write_string(&fs, desc.varyings)
+			strings.write_string(&fs, "\n#undef varying\n")
+		}
+		strings.write_string(&fs, "#line 1\n")
+		strings.write_string(&fs, desc.surface)
+		strings.write_string(&fs, `
+#line 300001
+void main() {
+	bool ortho = frame[0].camera.z != 0.0;
+	vec3 view_dir = ortho
+		? vec3(frame[0].view[0][2], frame[0].view[1][2], frame[0].view[2][2])
+		: normalize(frame[0].eye.xyz - v_world);
+	Surface_In sin_val = Surface_In(
+		v_world, length(v_normal) > 0.0 ? normalize(v_normal) : vec3(0.0), v_uv, v_uv1, v_color,
+		gl_FrontFacing, gl_FragCoord, v_instance_id, v_instance_color,
+		frame[0].eye.xyz, view_dir,
+		frame[0].view, frame[0].proj, frame[0].view_proj,
+		ortho, frame[0].frame.xy
+	);
+	vec4 c = surface(sin_val, params[0]);
+`)
+		if pass == .Mirror {
+			strings.write_string(&fs, `	if (dot(frame[0].clip_plane, vec4(v_world, 1.0)) < 0.0) {
+		discard;
+	}
+`)
+		}
+		strings.write_string(&fs, `	if (draw[0].instance.z == 0u) {
+		o_light = vec4(c.rgb, 1.0);
+	} else {
+		float a = clamp(c.a, 0.0, 1.0);
+		o_light = vec4(c.rgb * a, a);
+	}
+`)
+		if pass == .Mirror {
+			strings.write_string(&fs, `	o_run = o3d_mirror_run_of(v_world, o_light);
+`)
+		}
+		strings.write_string(&fs, "}\n")
+	}
+
+	cerrs: []oksl.Error
+	p, cerrs, ok = oksl.compile_pipeline(
+		{vertex = strings.to_string(vs), fragment = strings.to_string(fs), vertex_prelude = strings.to_string(vp), fragment_prelude = strings.to_string(fp)},
+		shader_options(formats, {layout = .Oplat}),
+	)
+	if !ok {
+		out := make([dynamic]Shader_Error, context.temp_allocator)
+		for ce in cerrs {
+			append(&out, remap_compile_error(s, ce, has_pos))
+		}
+		oksl.destroy_pipeline(p)
+		return nil, dedup_errors(out[:]), false
+	}
+	bad := strings.builder_make(context.temp_allocator)
+	push_check(p.vertex, Push, PUSH_STRUCTS[:], &bad)
+	push_check(p.fragment, Push, PUSH_STRUCTS[:], &bad)
+	if strings.builder_len(bad) > 0 {
+		msg := strings.clone(strings.to_string(bad))
+		append(&s.arena_strs, msg)
+		oksl.destroy_pipeline(p)
+		errs := make([]Shader_Error, 1, context.temp_allocator)
+		errs[0] = {code = .Push_Layout, section = .Params, name = msg}
+		return nil, errs, false
+	}
+	return p, nil, true
+}
+
+@(private = "file")
+remap_compile_error :: proc(s: ^Shaders, ce: oksl.Error, has_pos: bool) -> Shader_Error {
+	clone_err :: proc(s: ^Shaders, ce: oksl.Error) -> oksl.Error {
+		out := ce
+		if out.name != "" {
+			out.name = strings.clone(out.name)
+			append(&s.arena_strs, out.name)
+		}
+		if out.a != "" {
+			out.a = strings.clone(out.a)
+			append(&s.arena_strs, out.a)
+		}
+		if out.b != "" {
+			out.b = strings.clone(out.b)
+			append(&s.arena_strs, out.b)
+		}
+		if out.c != "" {
+			out.c = strings.clone(out.c)
+			append(&s.arena_strs, out.c)
+		}
+		return out
+	}
+
+	is_vertex := ce.pos.src == .Vertex || ce.pos.src == .Vertex_Prelude
+	stage := Shader_Stage.Vertex if is_vertex else .Fragment
+	line := ce.pos.line
+	c := clone_err(s, ce)
+
+	if line >= 300001 {
+		if ce.name == "main" {
+			return {code = .Reserved_Main, stage = stage, section = .Position if is_vertex else .Surface}
+		}
+		if ce.code == .Already_Declared || ce.code == .Already_Declared_At || ce.code == .Already_Defined_At {
+			sec := Shader_Section.Varyings if is_reserved_varying(ce.name) else (.Position if is_vertex else .Surface)
+			return {code = .Reserved_Name, stage = stage, section = sec, name = c.name}
+		}
+		if is_vertex && has_pos {
+			return {code = .Bad_Position_Signature, stage = stage, section = .Position}
+		}
+		if ce.code == .Unknown_Function && ce.name == "surface" {
+			return {code = .Missing_Surface, stage = stage, section = .Surface}
+		}
+		return {code = .Bad_Surface_Signature, stage = stage, section = .Surface}
+	}
+	if line >= 200001 {
+		if ce.name == "params" || ce.name == "params_opened" || strings.contains(ce.a, "bool") || strings.contains(ce.name, "Params") {
+			return {code = .Bad_Params, stage = stage, section = .Params}
+		}
+		return {code = .Compile, stage = stage, section = .Params, compile = c}
+	}
+	if line >= 100001 {
+		c.pos.line = line - 100000
+		return {code = .Compile, stage = stage, section = .Params, line = int(c.pos.line), col = int(ce.pos.col), compile = c}
+	}
+	if line >= 50001 {
+		c.pos.line = line - 50000
+		if (ce.code == .Already_Declared || ce.code == .Already_Declared_At) && is_reserved_varying(ce.name) {
+			return {code = .Reserved_Name, stage = stage, section = .Varyings, line = int(c.pos.line), col = int(ce.pos.col), name = c.name}
+		}
+		return {code = .Compile, stage = stage, section = .Varyings, line = int(c.pos.line), col = int(ce.pos.col), compile = c}
+	}
+	return {code = .Compile, stage = stage, section = .Position if is_vertex else .Surface, line = int(line), col = int(ce.pos.col), compile = c}
+}
+
+@(private = "file")
+dedup_errors :: proc(errs: []Shader_Error) -> []Shader_Error {
+	out := make([dynamic]Shader_Error, context.temp_allocator)
+	for e in errs {
+		seen := false
+		for prev in out {
+			if prev.code == e.code && prev.section == e.section && prev.line == e.line && prev.col == e.col && prev.compile.code == e.compile.code && prev.name == e.name {
+				seen = true
+				break
 			}
-			if o := sh.depth_frame[1]; o >= 0 {
-				put(out.bytes[at + int(o):], f32(1 if c.orthographic else 0))
-			}
+		}
+		if !seen {
+			append(&out, e)
 		}
 	}
-}
-
-// What a draw's built-ins hold through a camera.
-@(private = "file")
-Builtin_Values :: struct {
-	view, proj:        Mat4,
-	eye:               Vec3,
-	ortho:             bool,
-	instance_base:     u32,
-	opened:            f32,
-	shadow:            Maybe(Shadow),
-	fog_color:         Vec3,
-	fog_params:        [4]f32,
+	return out[:]
 }
 
 @(private = "file")
-builtin_values :: proc(scene: ^Scene, instance_base: u32, view, proj: Mat4, eye: Vec3, shadows: []Shadow) -> Builtin_Values {
-	fog_near, fog_far, fog_density := fog_terms(scene.fog)
-	return {
-		view          = view,
-		proj          = proj,
-		eye           = eye,
-		ortho         = scene.camera.orthographic,
-		instance_base = instance_base,
-		shadow        = shadows[0] if len(shadows) > 0 else nil,
-		fog_color  = linear(scene.fog.color),
-		fog_params = {f32(scene.fog.kind), fog_near, fog_far, fog_density},
+make_shader :: proc(s: ^Shaders, desc: Shader_Desc, formats: Shader_Formats) -> (sh: Shader) {
+	fail_single :: proc(sh: ^Shader, err: Shader_Error) {
+		sh.errors = make([]Shader_Error, 1)
+		sh.errors[0] = err
 	}
-}
-
-// The built-ins a stage reads (at `offsets`, -1: unread) into its block.
-@(private = "file")
-write_builtins :: proc(block: []u8, offsets: [Builtin]i32, v: ^Builtin_Values) {
-	for offset, b in offsets {
-		if offset < 0 {
-			continue
-		}
-		dst := block[offset:]
-		switch b {
-		case .Projection_Matrix:
-			put(dst, v.proj)
-		case .View_Matrix:
-			put(dst, v.view)
-		case .Camera_Position:
-			put(dst, v.eye)
-		case .Is_Orthographic:
-			put(dst, u32(1 if v.ortho else 0))
-		case .Instance_Base:
-			put(dst, v.instance_base)
-		case .Opened:
-			put(dst, v.opened)
-		case .Shadow_Matrix:
-			sh, ok := v.shadow.?
-			put(dst, sh.view_proj if ok else Mat4{})
-		case .Shadow_Params:
-			sh, ok := v.shadow.?
-			put(dst, [4]f32{f32(sh.size), sh.bias, sh.normal_bias, 1} if ok else [4]f32{})
-		case .Shadow_From:
-			sh, ok := v.shadow.?
-			put(dst, sh.from if ok else Vec4{})
-		case .Fog_Color:
-			put(dst, v.fog_color)
-		case .Fog_Params:
-			put(dst, v.fog_params)
-		}
-	}
-}
-
-// A material's uniforms (`r`, from `scene_uniforms`) by name into a block.
-@(private = "file")
-write_uniforms :: proc(scene: ^Scene, m: ^oksl.Module, block: []u8, r: Uniform_Range) {
-	for u in scene.uniforms[r.first:][:r.count] {
-		write_uniform(m, block, u.name, scene.uniform_floats[u.first:][:u.count])
-	}
-}
-
-@(private = "file")
-put :: #force_inline proc(dst: []u8, value: $T) {
-	value := value
-	mem.copy(raw_data(dst), &value, size_of(T))
-}
-
-// A uniform's components by name; an array takes its elements in order.
-// Names the stage does not read are skipped.
-@(private = "file")
-write_uniform :: proc(m: ^oksl.Module, block: []u8, name: string, values: []f32) {
-	for info in m.uniforms {
-		if info.name != name {
-			continue
-		}
-		if info.count == 0 {
-			oksl.set_uniform(m, block, name, values)
-			return
-		}
-		elem := info.type
-		elem.array = 0
-		per := type_floats(elem)
-		for e in 0 ..< min(int(info.count), len(values) / max(per, 1)) {
-			oksl.set_uniform(m, block, name, values[e * per:][:per], e)
-		}
+	if strings.trim_space(desc.surface) == "" {
+		fail_single(&sh, {code = .Missing_Surface, stage = .Fragment, section = .Surface})
 		return
 	}
+	has_pos := strings.trim_space(desc.position) != ""
+	has_var := strings.trim_space(desc.varyings) != ""
+	if has_var && !has_pos {
+		fail_single(&sh, {code = .Varyings_Without_Position, stage = .Vertex, section = .Varyings})
+		return
+	}
+	if len(desc.textures) > SHADER_MAPS {
+		fail_single(&sh, {code = .Too_Many_Textures, stage = .Fragment, section = .Textures, n = i64(len(desc.textures)), m = SHADER_MAPS})
+		return
+	}
+	for t, i in desc.textures {
+		if !is_valid_glsl_ident(t) {
+			name := strings.clone(t)
+			append(&s.arena_strs, name)
+			fail_single(&sh, {code = .Bad_Texture_Name, stage = .Fragment, section = .Textures, name = name})
+			return
+		}
+		for j in 0 ..< i {
+			if desc.textures[j] == t {
+				name := strings.clone(t)
+				append(&s.arena_strs, name)
+				fail_single(&sh, {code = .Bad_Texture_Name, stage = .Fragment, section = .Textures, name = name})
+				return
+			}
+		}
+	}
+
+	sh.has_position = has_pos
+	main_p, errs, ok := compile_variant(s, desc, .Main, false, formats)
+	if !ok {
+		sh.errors = slice.clone(errs)
+		return
+	}
+	sh.pipelines[.Main][0] = main_p
+	sh.varying_floats[.Main] = main_p.vertex.varying_floats
+	sh.corners[.Main] = corner_floats(main_p)
+
+	if main_p.vertex.varying_floats > MAX_VARYING_FLOATS {
+		fail_single(&sh, {code = .Too_Many_Varyings, stage = .Vertex, section = .Varyings, n = i64(main_p.vertex.varying_floats), m = MAX_VARYING_FLOATS})
+		return
+	}
+
+	if has_var {
+		extra_outputs := 0
+		for out_ in main_p.vertex.stage_outputs {
+			builtin := false
+			for bn in VALID_BUILTIN_VARYINGS {
+				if out_.name == bn {
+					builtin = true
+					break
+				}
+			}
+			if !builtin {
+				extra_outputs += 1
+			}
+		}
+		if extra_outputs == 0 {
+			fail_single(&sh, {code = .Varyings_Missing_Keyword, stage = .Vertex, section = .Varyings})
+			return
+		}
+	}
+
+	// Eagerly compile remaining variants: Mirror (mesh), Mesh/Skinned for all active passes.
+	passes: [4]Shader_Pass = {.Main, .Mirror, .Shadow, .Velocity}
+	n_passes := 4 if has_pos else 2
+	for pass in passes[:n_passes] {
+		for skinned in 0 ..< 2 {
+			if pass == .Main && skinned == 0 {
+				continue
+			}
+			vp, verrs, vok := compile_variant(s, desc, pass, skinned == 1, formats)
+			if !vok {
+				sh.errors = slice.clone(verrs)
+				return
+			}
+			sh.pipelines[pass][skinned] = vp
+			if skinned == 0 {
+				sh.varying_floats[pass] = vp.vertex.varying_floats
+				sh.corners[pass] = corner_floats(vp)
+			}
+		}
+	}
+
+	if strings.trim_space(desc.params) != "" {
+		for st in main_p.fragment.structs {
+			if st.name != "Params" {
+				continue
+			}
+			sh.params_size = st.size
+			fields := make([]Param_Field, len(st.fields))
+			for f, i in st.fields {
+				name := strings.clone(f.name)
+				append(&s.arena_strs, name)
+				fsize := oksl_type_size(f.type, main_p.fragment.structs)
+				count := int(f.type.array)
+				stride := fsize / count if count > 0 else 0
+				fields[i] = {
+					name   = name,
+					type   = f.type,
+					offset = f.offset,
+					size   = fsize,
+					count  = count,
+					stride = stride,
+				}
+			}
+			sh.params = fields
+			break
+		}
+	}
+
+	if len(desc.textures) > 0 {
+		texs := make([]string, len(desc.textures))
+		for t, i in desc.textures {
+			texs[i] = strings.clone(t)
+		}
+		sh.textures = texs
+	}
+
+	// Detect whether fragment calls shadow_at() via oplat_channels reading Frame_Block.shadow_maps.
+	sm_lo := i32(offset_of(Frame_Block, shadow_maps))
+	sm_hi := sm_lo + i32(size_of([MAX_SHADOWS]Gpu_Texture))
+	frame_ptr_off := i32(offset_of(Push, frame))
+	for ch in main_p.fragment.program.oplat_channels {
+		if ch.tex.ptr_offset == frame_ptr_off && ch.tex.offset >= sm_lo && ch.tex.offset < sm_hi {
+			sh.reads_shadow = true
+			break
+		}
+	}
+	return
 }

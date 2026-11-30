@@ -41,6 +41,10 @@ flat out vec3 v_back0;
 flat out vec3 v_back1;
 flat out vec3 v_back2;
 #endif
+#ifdef CUSTOM_MATERIAL
+flat out uint v_instance_id;
+flat out vec3 v_instance_color;
+#endif
 #endif
 out vec2 v_uv;
 out vec2 v_uv1;
@@ -54,15 +58,15 @@ flat out uint v_quad;
 
 #if GEOMETRY == 1
 // The vertex's joints (o3d.Skin_Vertex.joints: four u16s in two words).
-uvec4 vertex_joints() {
+uvec4 o3d_vertex_joints() {
 	uvec2 j = skin[gl_VertexID].joints;
 	return uvec4(j.x & 0xFFFFu, j.x >> 16u, j.y & 0xFFFFu, j.y >> 16u);
 }
 
 // The frame's joint table (o3d.joint_table): the draw's joints now from
 // draw.skin.x, at the shutter's opening from draw.skin.y.
-mat4 skin_matrix(uint base) {
-	uvec4 j = vertex_joints();
+mat4 o3d_skin_matrix(uint base) {
+	uvec4 j = o3d_vertex_joints();
 	vec4 w = skin[gl_VertexID].weights;
 	return joints[base + j.x] * w.x + joints[base + j.y] * w.y + joints[base + j.z] * w.z + joints[base + j.w] * w.w;
 }
@@ -70,7 +74,7 @@ mat4 skin_matrix(uint base) {
 
 #if PASS == 2
 // The vertex as at the shutter's opening: its targets then, its joints then.
-vec3 opened_position() {
+vec3 o3d_opened_position() {
 	vec3 pos = verts[gl_VertexID].position;
 #if GEOMETRY != 2
 	for (uint k = 0u; k < draw[0].opened_morph_info.x; k++) {
@@ -78,10 +82,37 @@ vec3 opened_position() {
 	}
 #endif
 #if GEOMETRY == 1
-	pos = (skin_matrix(draw[0].skin.y) * vec4(pos, 1.0)).xyz;
+	pos = (o3d_skin_matrix(draw[0].skin.y) * vec4(pos, 1.0)).xyz;
 #endif
 	return pos;
 }
+
+#ifdef CUSTOM_POSITION
+void o3d_opened_pose(out vec3 pos, out vec3 norm) {
+	pos = verts[gl_VertexID].position;
+	norm = verts[gl_VertexID].normal;
+#if GEOMETRY != 2
+	for (uint k = 0u; k < draw[0].opened_morph_info.x; k++) {
+		uint d = draw[0].opened_morph_bases[k >> 2u][k & 3u] + uint(gl_VertexID);
+		float w = draw[0].opened_morph_weights[k >> 2u][k & 3u];
+		pos += deltas[d].position.xyz * w;
+		norm += deltas[d].normal.xyz * w;
+	}
+#endif
+#if GEOMETRY == 1
+	mat4 skinned = o3d_skin_matrix(draw[0].skin.y);
+	pos = (skinned * vec4(pos, 1.0)).xyz;
+	norm = (skinned * vec4(norm, 0.0)).xyz;
+#endif
+}
+
+mat3 o3d_cofactor_normal(mat4 m) {
+	mat3 a = mat3(m);
+	mat3 cf = mat3(cross(a[1], a[2]), cross(a[2], a[0]), cross(a[0], a[1]));
+	float det = dot(a[0], cf[0]);
+	return abs(det) > 1e-12 ? cf * (1.0 / det) : a;
+}
+#endif
 #endif
 
 void main() {
@@ -96,21 +127,44 @@ void main() {
 	}
 #endif
 #if GEOMETRY == 1
-	mat4 skinned = skin_matrix(draw[0].skin.x);
+	mat4 skinned = o3d_skin_matrix(draw[0].skin.x);
 	pos = (skinned * vec4(pos, 1.0)).xyz;
 	norm = (skinned * vec4(norm, 0.0)).xyz;
 #endif
 	uint r = draw[0].instance.x + uint(gl_InstanceID);
 	mat4 model = mat4(rows[r].model[0], rows[r].model[1], rows[r].model[2], rows[r].model[3]);
-	vec4 world = model * vec4(pos, 1.0);
-	gl_Position = draw[0].view_proj * world;
-#if PASS == 0
-	v_world = world.xyz;
-	v_normal = mat3(rows[r].normal[0].xyz, rows[r].normal[1].xyz, rows[r].normal[2].xyz) * norm;
-	// sRGB bytes and alpha (o3d.Vertex.color), normalized.
+#if PASS == 0 || defined(CUSTOM_POSITION)
+	mat3 norm_mat = mat3(rows[r].normal[0].xyz, rows[r].normal[1].xyz, rows[r].normal[2].xyz);
 	uint c = verts[gl_VertexID].color;
 	vec4 color = vec4(uvec4(c, c >> 8u, c >> 16u, c >> 24u) & 255u) / 255.0;
-	v_color = vec4(linear_rgb(color.rgb), color.a);
+	vec4 vcol = vec4(linear_rgb(color.rgb), color.a);
+#endif
+#ifdef CUSTOM_POSITION
+	Vertex_In vin = Vertex_In(
+		pos, norm, verts[gl_VertexID].uv, verts[gl_VertexID].uv1, vcol,
+		uint(gl_VertexID), uint(gl_InstanceID), rows[r].tint.rgb,
+		model, norm_mat,
+		frame[0].view, frame[0].proj, draw[0].view_proj,
+		frame[0].eye.xyz, frame[0].camera.z != 0.0
+	);
+	Vertex_Out vout = position(vin, params[0]);
+	pos = vout.position;
+	norm = vout.normal;
+	vec4 world = model * vec4(pos, 1.0);
+	gl_Position = vout.use_clip ? vout.clip_position : draw[0].view_proj * world;
+#else
+	vec4 world = model * vec4(pos, 1.0);
+	gl_Position = draw[0].view_proj * world;
+#endif
+#if PASS == 0
+	v_world = world.xyz;
+	v_normal = norm_mat * norm;
+	// sRGB bytes and alpha (o3d.Vertex.color), normalized.
+	v_color = vcol;
+#ifdef CUSTOM_MATERIAL
+	v_instance_id = uint(gl_InstanceID);
+	v_instance_color = rows[r].tint.rgb;
+#endif
 #ifdef FLAG_INSTANCE_TINT
 	v_tint = rows[r].tint.rgb;
 	v_emissive = rows[r].emissive;
@@ -140,7 +194,22 @@ void main() {
 #endif
 #if PASS == 2
 	mat4 opened = mat4(rows[r].opened[0], rows[r].opened[1], rows[r].opened[2], rows[r].opened[3]);
-	v_opened = (draw[0].opened_view_proj * (opened * vec4(opened_position(), 1.0))).xyw;
+#ifdef CUSTOM_POSITION
+	vec3 opos, onorm;
+	o3d_opened_pose(opos, onorm);
+	Vertex_In vin_open = Vertex_In(
+		opos, onorm, verts[gl_VertexID].uv, verts[gl_VertexID].uv1, vcol,
+		uint(gl_VertexID), uint(gl_InstanceID), rows[r].tint.rgb,
+		opened, o3d_cofactor_normal(opened),
+		frame[0].opened_view, frame[0].opened_proj, draw[0].opened_view_proj,
+		frame[0].opened_eye.xyz, frame[0].camera.z != 0.0
+	);
+	Vertex_Out vo_open = position(vin_open, params_opened[0]);
+	vec4 clip_o = vo_open.use_clip ? vo_open.clip_position : draw[0].opened_view_proj * (opened * vec4(vo_open.position, 1.0));
+	v_opened = clip_o.xyw;
+#else
+	v_opened = (draw[0].opened_view_proj * (opened * vec4(o3d_opened_position(), 1.0))).xyw;
+#endif
 #endif
 	v_uv = verts[gl_VertexID].uv;
 	v_uv1 = verts[gl_VertexID].uv1;

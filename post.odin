@@ -1,9 +1,9 @@
 package o3d
 
-// The frame's passes after its light on the CPU: shaders/post.frag's
+// The frame's passes after its light on the CPU: shaders/push/post.frag's
 // programs (shading.odin's POST_PASSES), each run by oksl over its target
 // in bands of rows across a pool's threads, as the GPU draws them
-// (o3d_sdlgpu's post_draw): the output, bloom's chain, the depth of
+// (`oplatgpu`'s post_draw): the output, bloom's chain, the depth of
 // field's phases and the motion blur's.
 
 import "core:mem"
@@ -77,7 +77,6 @@ post_run_pixels :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass
 @(private = "file")
 post_bands :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, job: Post_Job, pool: ^thread.Pool) {
 	job := job
-	assert(p.push, "the software renderer's post passes are in the push-block form")
 	x := pass_get(p, pass)
 	if x == nil || job.width <= 0 || job.height <= 0 {
 		return
