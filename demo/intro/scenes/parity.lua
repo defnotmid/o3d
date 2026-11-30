@@ -28,7 +28,7 @@ scene { "Parity", start = score.time("parity"), cue = "parity", render = functio
   end
   if lb >= 0.5 then
     local l = ui.snap(lb - 0.5)
-    local left = "SDL_GPU · Vulkan"
+    local left = "oplat · Vulkan"
     ui.chip(920 - (1 - l) * 40 - (text_width { left, font = ui.MONO, size = 28 } + 39), 200, left, ui.Z, ui.BG, 28, l)
     ui.chip(1000 + (1 - l) * 40, 200, "software · on the CPU", ui.PINK, ui.BG, 28, l)
   end

@@ -700,7 +700,7 @@ compile_variant :: proc(s: ^Shaders, desc: Shader_Desc, pass: Shader_Pass, skinn
 		strings.write_byte(&vs, '\n')
 	}
 	strings.write_string(&vs, "#line 300001\n")
-	strings.write_string(&vs, VERTEX_PUSH_GLSL)
+	strings.write_string(&vs, VERTEX_GLSL)
 
 	fp := strings.builder_make(context.temp_allocator)
 	strings.write_string(&fp, O3D_COMMON)
@@ -716,7 +716,7 @@ compile_variant :: proc(s: ^Shaders, desc: Shader_Desc, pass: Shader_Pass, skinn
 	write_custom_struct_and_push(&fs, desc.params, desc.textures)
 	if pass == .Shadow || pass == .Velocity {
 		fmt.sbprintf(&fs, "#define ENTRY %d\n#line 300001\n", 7 if pass == .Velocity else 6)
-		strings.write_string(&fs, DEPTH_PUSH_GLSL)
+		strings.write_string(&fs, DEPTH_GLSL)
 	} else {
 		strings.write_string(&fs, FRAGMENT_HELPERS_GLSL)
 		if pass == .Mirror {

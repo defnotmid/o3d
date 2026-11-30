@@ -29,7 +29,7 @@ GPU (no `--software`), or both halves come from the CPU.
 | 9-12 | Light + lens | half time in the dark: a SpotLight swinging its shadow round, the gills emissive under the view's bloom, then the lens opening to f/1.4 and racking focus to the lamps behind |
 | 13-16 | glTF 2.0 | the chorus: the Khronos Fox (a skin, each clip in turn), AnimatedMorphCube (morph targets), ToyCar (clearcoat, sheen, transmission) |
 | 17-20 | 2D on 3D | the breakdown, chips alone again: a screen whose picture is a panel (Oxa's SVG, its parts swapped on the beat), "o3d" on the floor as a ShapeGeometry (exact coverage), Oxa's silhouette extruded with bevels |
-| 21-24 | Parity | one view, the left half drawn on the GPU (SDL_GPU) and the right by the software renderer, and gpu_check's numbers |
+| 21-24 | Parity | one view, the left half drawn on the GPU (oplat gpu/) and the right by the software renderer, and gpu_check's numbers |
 | 25-28 | Outro | the wordmark extruded beside Oxa's voxels over the spectrum; the song lands on its tonic only here |
 
 ## Facts on screen

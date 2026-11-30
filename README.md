@@ -438,14 +438,13 @@ as `deps:oicut/image` and, in `o3d/oplatgpu`, oplat's GPU API as
 [oicut](https://github.com/defnotmid/oicut) and
 [oplat](https://github.com/defnotmid/oplat) next to o3d, and builds pass
 `-collection:deps=..` (the directory holding them). There is no shader
-toolchain: oksl compiles `shaders/push/` at load, with ocurves' `curves.GLSL`
+toolchain: oksl compiles `shaders/` at load, with ocurves' `curves.GLSL`
 for exact shapes. o3d does not compile against an ocurves whose words
 have another layout (`curves.FORMAT`; each o3d tag names the ocurves it
 needs), where its shapes would draw garbage.
 
 - `odin test . -collection:deps=..` and `odin test oplatgpu -collection:deps=..`:
-  the CPU and GPU tests. A GPU test fails without a device unless
-  `O3D_NO_GPU=1` (CI without a GPU).
+  the CPU and GPU tests (a GPU test fails without a device).
 - `odin run tools/gpu_check -collection:deps=.. [-- [-compare baseline.txt] [-light] [out_dir]]`:
   every GPU-vs-software parity case (`PARITY_CASES`, 49 scenes including custom
   materials) on the main thread by PSNR, optionally saving both frames, then the
@@ -540,7 +539,7 @@ needs), where its shapes would draw garbage.
   matrix node's decomposed first), and material rows hide, re-flag or
   replace every primitive of their material. Morphs (up to
   `MAX_MORPH_TARGETS = 8` active non-zero targets per draw) are applied before skinning in
-  `shaders/push/o3d.vert` (reading the `Morph_Delta` storage buffer by
+  `shaders/o3d.vert` (reading the `Morph_Delta` storage buffer by
   `gl_VertexID`) on both renderers, the shadow and depth passes included,
   and before a custom material's `position` hook. A failed load returns a `Gltf_Error` with
   `GLTF_ERROR_TEXT` for messages. If `extensionsRequired` names an extension
@@ -655,7 +654,7 @@ needs), where its shapes would draw garbage.
   samples).
 - **Shader contract:** the shaders' blocks are Odin structs
   (`Draw_Block`, `Material_Block`, `Frame_Block`, `Post_Block` and the
-  passes'). Every shader uses the push-block form (`shaders/push/`,
+  passes'). Every shader uses the push-block form (`shaders/`,
   `shading_push.odin`, `Layout.Oplat`): GLSL structs are declared from
   the Odin definitions and read through push-block addresses (`Push`,
   `Pass_Push`), with textures' and samplers' handles in the blocks; every
@@ -663,7 +662,7 @@ needs), where its shapes would draw garbage.
   `Shading_Flag`s become `FLAG_*` defines, the frame's lights and shadows
   code generated per variant, and the constants both sides use (`FOCUS_TILE`,
   `MOTION_FAR`, `Tone_Mapping`'s values) come from Odin in the prelude.
-- **Shading** is one program, `shaders/push/o3d.frag`, which oksl compiles
+- **Shading** is one program, `shaders/o3d.frag`, which oksl compiles
   for the GPU and its interpreter/JIT runs on the CPU: Lambert diffuse plus GGX specular with Smith
   correlated visibility and Schlick Fresnel, plus equirectangular
   environment lighting (`scene.environment`, `scene.environment_intensity`)
@@ -675,7 +674,7 @@ needs), where its shapes would draw garbage.
   `linear(fog.color)`), written as light; the frame's pixels then through
   `tone_map` (`None`, `Linear`, `Reinhard`, `Cineon`, `ACES_Filmic`, `AgX`,
   `Neutral` with `tone_mapping_exposure`) and sRGB encoding, once each
-  (`shaders/push/post.frag`'s output pass). When a texture is used as `scene.environment` (or blurred
+  (`shaders/post.frag`'s output pass). When a texture is used as `scene.environment` (or blurred
   `scene.background`), the texture has derived maps, as it has mipmaps: a
   GGX-prefiltered radiance mip chain (roughness 0..1) and a
   cosine-convolved diffuse irradiance map in `Textures`, sampled alike by
@@ -695,7 +694,7 @@ needs), where its shapes would draw garbage.
   the background and, prefiltered, the environment (three.js draws it as
   a mesh and bakes it with PMREMGenerator).
   The tests compare the two renderers.
-- **Bloom (`bloom.odin`, `shaders/push/post.frag`'s `BLOOM_*` passes):** `scene.bloom` (`threshold`,
+- **Bloom (`bloom.odin`, `shaders/post.frag`'s `BLOOM_*` passes):** `scene.bloom` (`threshold`,
   `strength`, `radius`, as ovg's `.Bloom` filter's, so the same numbers give the
   same glow on a 2D layer and a 3D frame) works on the frame's linear light, after
   its motion blur and before its depth of field and tone mapping: each pixel's
@@ -704,7 +703,7 @@ needs), where its shapes would draw garbage.
   a Gaussian with `radius` as its sigma on the level where that is a few texels.
   It joins the light where that is tone mapped, so no pass at the frame's size is
   added; light over nothing gives the pixel coverage. Both renderers run the same passes.
-- **Motion blur (`motion_blur.odin`, `shaders/push/post.frag`'s `MOTION_*` passes):** the
+- **Motion blur (`motion_blur.odin`, `shaders/post.frag`'s `MOTION_*` passes):** the
   frame's depth pass writes, beside its depth, each pixel's velocity (its
   place now less where its surface was at the shutter's opening, in
   pixels: both clip positions interpolated and divided per pixel, the
@@ -737,7 +736,7 @@ needs), where its shapes would draw garbage.
   camera-facing quad
   (farthest first unless `.Additive`) with a row in the frame's sprite
   table, which both renderers read per quad as exact shapes read their
-  curve tables (`shaders/push/o3d.frag`'s sprite entry). The material's `color_map` is the sprite and its colour and
+  curve tables (`shaders/o3d.frag`'s sprite entry). The material's `color_map` is the sprite and its colour and
   opacity multiply the row's; drawn unlit, blended or added
   (`.Additive`), fogged and tone mapped; `softness` fades a particle over
   that distance before the frame's depth (soft particles), which is then
@@ -882,7 +881,7 @@ needs), where its shapes would draw garbage.
   light's direct light by `shadow_factor` (with perspective divide `c.xyz /
   c.w`): a 3x3 grid of bilinear depth comparisons (a 4x4 block of texels
   weighed 1 - f, 1, 1, f per axis), edges repeated, outside the light's view
-  lit. Both renderers run it (`shadow_factor` in `shaders/push/o3d.frag`).
+  lit. Both renderers run it (`shadow_factor` in `shaders/o3d.frag`).
 - **Order:** draws whose bounding sphere (the geometry's radius plus
   `(sum |w_t|) * morph_radius`, scaled with the draw, or covering the posed
   joints for a skinned draw) is outside the view, or whose shader failed or
@@ -901,7 +900,7 @@ needs), where its shapes would draw garbage.
   word, the top bit for even-odd), and the GPU mirrors it as one storage
   buffer. The geometry is a `.Curves` quad per glyph (an exact shape is a
   run of one) over its set's bounds, `uv1` the shape coordinate; the
-  fragment finds its quad's entry by the quad (`shaders/push/o3d.vert` passes
+  fragment finds its quad's entry by the quad (`shaders/o3d.vert` passes
   `gl_VertexID` / 4 flat, the draw's vertices counted from its first, as
   morphed draws' are).
   Each frame `expand_draws` grows each quad
@@ -926,9 +925,9 @@ needs), where its shapes would draw garbage.
   push-block form), which is plain Odin in the binary (no external
   toolchain), to the GPU device's format (SPIR-V for Vulkan, MSL for Metal;
   `Shader_Formats`) and to programs its CPU JIT /
-  interpreter runs. Built-in variants (`shaders/push/o3d.vert`,
-  `shaders/push/o3d.frag`, `shaders/push/o3d_depth.frag`,
-  `shaders/push/post.frag` and the fullscreen passes) are compiled lazily per
+  interpreter runs. Built-in variants (`shaders/o3d.vert`,
+  `shaders/o3d.frag`, `shaders/o3d_depth.frag`,
+  `shaders/post.frag` and the fullscreen passes) are compiled lazily per
   `Program_Key` (`Programs`, `program_get`). Custom materials (`Shaders`)
   are compiled eagerly by `shader(&shaders, desc)` into 4 or 8 variants; a
   shader that fails keeps its mapped errors (`Shader_Error`, pointing back

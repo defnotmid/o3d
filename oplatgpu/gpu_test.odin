@@ -1,9 +1,7 @@
 package o3d_oplatgpu
 
-import "core:log"
 import "core:math"
 import "core:mem"
-import "core:os"
 import "core:slice"
 import "core:sync"
 import "core:testing"
@@ -34,12 +32,7 @@ open_device :: proc(t: ^testing.T, dev: ^gpu.Device, max_textures: int = 0) -> b
 		return true
 	}
 	sync.mutex_unlock(&test_device_mutex)
-	buf: [16]u8
-	if os.get_env(buf[:], "O3D_NO_GPU") != "" {
-		log.warn("no GPU device: skipped (O3D_NO_GPU)")
-		return false
-	}
-	testing.fail_now(t, "no GPU device (set O3D_NO_GPU=1 to skip the GPU tests)")
+	testing.fail_now(t, "no GPU device")
 }
 
 @(private = "file")
@@ -48,7 +41,7 @@ close_device :: proc(dev: ^gpu.Device) {
 	sync.mutex_unlock(&test_device_mutex)
 }
 
-// Opens a validated GPU device for unit testing, or skips when O3D_NO_GPU is set.
+// Opens a validated GPU device for unit testing, failing the test without one.
 @(private = "file")
 test_gpu :: proc(t: ^testing.T, g: ^GPU) -> bool {
 	sync.mutex_lock(&test_device_mutex)
@@ -56,12 +49,7 @@ test_gpu :: proc(t: ^testing.T, g: ^GPU) -> bool {
 		return true
 	}
 	sync.mutex_unlock(&test_device_mutex)
-	buf: [16]u8
-	if os.get_env(buf[:], "O3D_NO_GPU") != "" {
-		log.warn("no GPU device: skipped (O3D_NO_GPU)")
-		return false
-	}
-	testing.fail_now(t, "no GPU device (set O3D_NO_GPU=1 to skip the GPU tests)")
+	testing.fail_now(t, "no GPU device")
 }
 
 @(private = "file")
@@ -2381,7 +2369,7 @@ test_custom_materials_gpu :: proc(t: ^testing.T) {
 	testing.expect_value(t, record(&g, &j_stale, out_b, &rec), o3d.Error.Not_Prepared)
 	gpu.wait(g.device, gpu.submit(&rec))
 
-	// 5. Bug 4: custom material without position ignores .Alpha_Mask/.Color_Map/.Alpha_Map/opacity=0 in depth and shadow passes.
+	// 5. custom material without position ignores .Alpha_Mask/.Color_Map/.Alpha_Map/opacity=0 in depth and shadow passes.
 	no_pos_id, nperr := o3d.shader(&shaders2, {surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.9, 0.2, 0.1, 1.0); }`})
 	testing.expect_value(t, len(nperr), 0)
 	zero_tex_tbl: o3d.Textures
@@ -2417,7 +2405,7 @@ test_custom_materials_gpu :: proc(t: ^testing.T) {
 	lit_g := px_b4[(H / 2 * W + 56) * 4]
 	testing.expectf(t, shad_g < 80 && lit_g > 120, "GPU custom draw with Alpha_Mask+opacity=0 casts shadow: shadowed=%d lit=%d", shad_g, lit_g)
 
-	// 6. Bug 5: sync_shaders keeps cached pipelines and mirrored generation when shaders == nil or generation == 0.
+	// 6. sync_shaders keeps cached pipelines and mirrored generation when shaders == nil or generation == 0.
 	mirrored_gen := g.mirrored.shaders
 	pipe_count := len(g.shader_pipelines)
 	testing.expect(t, mirrored_gen != 0 && pipe_count > 0)

@@ -28,7 +28,7 @@ SAMPLES :: u32(4)
 SHADER_FORMAT :: o3d.Shader_Format.MSL when ODIN_OS == .Darwin else o3d.Shader_Format.SPIRV
 
 @(private = "file")
-MIP_FULLSCREEN_VERT :: #load("../shaders/push/fullscreen.vert", string)
+MIP_FULLSCREEN_VERT :: #load("../shaders/fullscreen.vert", string)
 
 @(private = "file")
 MIP_ARRAY_PRELUDE :: `precision highp float;

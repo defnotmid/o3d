@@ -1,6 +1,6 @@
 package o3d
 
-// The frame's passes after its light on the CPU: shaders/push/post.frag's
+// The frame's passes after its light on the CPU: shaders/post.frag's
 // programs (shading.odin's POST_PASSES), each run by oksl over its target
 // in bands of rows across a pool's threads, as the GPU draws them
 // (`oplatgpu`'s post_draw): the output, bloom's chain, the depth of

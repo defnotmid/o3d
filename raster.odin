@@ -9,7 +9,7 @@ import "deps:oksl"
 // Phase 3 of the software renderer: each band clears its rows, lays the
 // background into its samples (its pass program, as the GPU draws it
 // first), rasterizes its triangles in drawing order in 2x2 quads, each
-// draw's quads shaded by its program (a variant of shaders/push/o3d.frag, or
+// draw's quads shaded by its program (a variant of shaders/o3d.frag, or
 // a custom material's), into its samples' light (half floats, premultiplied by
 // coverage, blended there, as the GPU's frame), and resolves its pixels:
 // the 4 samples averaged into the frame's light, which post.odin's passes

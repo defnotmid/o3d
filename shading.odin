@@ -1,6 +1,6 @@
 package o3d
 
-// o3d's own shading: shaders/push/o3d.vert, o3d.frag, o3d_depth.frag and the
+// o3d's own shading: shaders/o3d.vert, o3d.frag, o3d_depth.frag and the
 // fullscreen passes, oksl GLSL (Layout.Oplat) compiled at load into push-block
 // programs for both oplatgpu and the CPU software renderer.
 //
@@ -18,9 +18,9 @@ import "core:strings"
 import "deps:oksl"
 import curves "deps:ocurves"
 
-// shaders/push/o3d.frag reads an exact shape's words (its entry's fill rule,
+// shaders/o3d.frag reads an exact shape's words (its entry's fill rule,
 // curve.odin's CURVE_EVEN_ODD) in this layout of ocurves'.
-#assert(curves.FORMAT == 2, "ocurves' words have another layout than shaders/push/o3d.frag reads: use the ocurves this o3d's tag names")
+#assert(curves.FORMAT == 2, "ocurves' words have another layout than shaders/o3d.frag reads: use the ocurves this o3d's tag names")
 
 // Both stages' helpers, ahead of their declarations.
 @(private)
@@ -249,7 +249,7 @@ program_get :: proc(p: ^Programs, key: Program_Key) -> i32 {
 	if found, ok := p.keys[key]; ok {
 		return found if p.list[found].pipeline != nil else -1
 	}
-	x := program_compile_push(key, p.formats)
+	x := program_compile(key, p.formats)
 	if x.pipeline == nil {
 		fmt.eprintfln("o3d: shader variant %v failed:\n%s", key, x.errors)
 	}
@@ -708,7 +708,7 @@ pass_get :: proc(p: ^Programs, pass: Pass) -> ^Pass_Program {
 		if pass in POST_PASSES {
 			fmt.sbprintf(&b, "#define PASS_%s 1\n", strings.to_upper(reflect.enum_string(pass), context.temp_allocator))
 		}
-		x.pipeline, x.errors = pass_compile_push(pass, strings.to_string(b), p.formats)
+		x.pipeline, x.errors = pass_compile(pass, strings.to_string(b), p.formats)
 		if x.pipeline == nil {
 			fmt.eprintfln("o3d: the %v pass failed:\n%s", pass, x.errors)
 			return nil

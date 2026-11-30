@@ -1,7 +1,7 @@
 package o3d
 
 // o3d's own shading in oplat gpu/'s push-block form (oksl's Layout.Oplat):
-// shaders/push/, which the software renderer runs on the CPU and oplatgpu
+// shaders/, which the software renderer runs on the CPU and oplatgpu
 // compiles to SPIR-V and MSL for Vulkan 1.3 and Metal 3. A draw's push block
 // holds only the GPU addresses of what it reads (Push): its geometry's vertices
 // from its first one, the frame's tables, and its blocks (Draw_Block,
@@ -34,7 +34,7 @@ SAMPLER_ENV :: Gpu_Sampler(2) // linear, repeating around, clamped at the poles
 SAMPLER_NEAREST :: Gpu_Sampler(1) // nearest, clamped: shadow maps, the frame's depth
 SAMPLER_FRAME :: Gpu_Sampler(0) // linear, clamped: the frame behind glass, the reflection
 
-// A draw's push block (shaders/push's O3d_Push): where what it reads is, 0
+// A draw's push block (the shaders' O3d_Push): where what it reads is, 0
 // where it reads none. `verts` and `skin` are its geometry's from its
 // first vertex (gl_VertexID counts from there).
 Push :: struct {
@@ -77,11 +77,11 @@ PUSH_GLSL :: `push O3d_Push {
 PUSH_STRUCTS := [?]typeid{Vertex, Skin_Vertex, Morph_Delta, Instance_Row, Sprite_Row, Draw_Block, Material_Block, Frame_Block}
 
 @(private)
-VERTEX_PUSH_GLSL :: #load("shaders/push/o3d.vert", string)
+VERTEX_GLSL :: #load("shaders/o3d.vert", string)
 @(private)
-FRAGMENT_PUSH_GLSL :: #load("shaders/push/o3d.frag", string)
+FRAGMENT_GLSL :: #load("shaders/o3d.frag", string)
 @(private)
-DEPTH_PUSH_GLSL :: #load("shaders/push/o3d_depth.frag", string)
+DEPTH_GLSL :: #load("shaders/o3d_depth.frag", string)
 
 // The variants' structs' declarations and push block, ahead of a stage.
 @(private)
@@ -251,12 +251,12 @@ push_check :: proc(m: ^oksl.Module, push: typeid, types: []typeid, bad: ^strings
 
 // A built-in variant in the push-block form.
 @(private)
-program_compile_push :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Program) {
+program_compile :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Program) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	x.key = key
 	vp, fp := vertex_prelude(key), fragment_prelude(key)
-	fragment := DEPTH_PUSH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_PUSH_GLSL
-	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_PUSH_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
+	fragment := DEPTH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_GLSL
+	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
 	if !ok {
 		x.errors = strings.clone(oksl.format_errors(errors, context.temp_allocator))
 		oksl.destroy_pipeline(p)
@@ -275,7 +275,7 @@ program_compile_push :: proc(key: Program_Key, formats: Shader_Formats) -> (x: P
 	return
 }
 
-// A fullscreen pass's push block (shaders/push's O3d_Pass): its block's
+// A fullscreen pass's push block (the shaders' O3d_Pass): its block's
 // address (Background_Block, Far_Block or Post_Block; Depth_Image passes
 // Depth_Image_Block inline).
 Pass_Push :: struct {
@@ -283,25 +283,25 @@ Pass_Push :: struct {
 }
 
 @(private = "file", rodata)
-PASS_PUSH_SOURCES := #partial [Pass]string {
-	.Background   = #load("shaders/push/background.frag", string),
-	.Velocity_Far = #load("shaders/push/velocity_far.frag", string),
-	.Depth_Image  = #load("shaders/push/depth_image.frag", string),
+PASS_SOURCES := #partial [Pass]string {
+	.Background   = #load("shaders/background.frag", string),
+	.Velocity_Far = #load("shaders/velocity_far.frag", string),
+	.Depth_Image  = #load("shaders/depth_image.frag", string),
 }
 
 @(private = "file")
-POST_PUSH_GLSL :: #load("shaders/push/post.frag", string)
+POST_GLSL :: #load("shaders/post.frag", string)
 @(private = "file")
-FULLSCREEN_PUSH_GLSL :: #load("shaders/push/fullscreen.vert", string)
+FULLSCREEN_GLSL :: #load("shaders/fullscreen.vert", string)
 
 // A pass in the push-block form (Programs.push): its block's struct and
 // push block, and Post_Block's maps' indices (MAP_<NAME>).
 @(private)
-pass_compile_push :: proc(pass: Pass, constants: string, formats: Shader_Formats) -> (pl: ^oksl.Pipeline, errors: string) {
+pass_compile :: proc(pass: Pass, constants: string, formats: Shader_Formats) -> (pl: ^oksl.Pipeline, errors: string) {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	source, block := PASS_PUSH_SOURCES[pass], pass_block(pass)
+	source, block := PASS_SOURCES[pass], pass_block(pass)
 	if pass in POST_PASSES {
-		source = POST_PUSH_GLSL
+		source = POST_GLSL
 	}
 	decls := strings.builder_make(context.temp_allocator)
 	inline_push := pass == .Depth_Image
@@ -322,7 +322,7 @@ pass_compile_push :: proc(pass: Pass, constants: string, formats: Shader_Formats
 	}
 	vp := strings.concatenate({O3D_COMMON, strings.to_string(decls)}, context.temp_allocator)
 	fp := strings.concatenate({constants, strings.to_string(decls)}, context.temp_allocator)
-	p, errs, ok := oksl.compile_pipeline({vertex = FULLSCREEN_PUSH_GLSL, fragment = source, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
+	p, errs, ok := oksl.compile_pipeline({vertex = FULLSCREEN_GLSL, fragment = source, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
 	bad := strings.builder_make(context.temp_allocator)
 	if ok {
 		push_check(p.vertex, push_type, types, &bad)

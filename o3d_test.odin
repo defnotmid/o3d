@@ -3594,13 +3594,14 @@ test_shader_v3_semantics :: proc(t: ^testing.T) {
 	testing.expectf(t, right_half[2] > right_half[1], "discarded right half reveals blue background: %v", right_half)
 }
 
-// Regression tests for round-2 material fixes (Bugs 1-4, Risks 6-7, Nit 9).
+// Custom materials' edges: errors kept past their pipeline, varyings,
+// reserved names, the mirror, param ranges and flags that don't apply.
 @(test)
-test_shader_round2_fixes :: proc(t: ^testing.T) {
+test_shader_material_edges :: proc(t: ^testing.T) {
 	shaders: Shaders
 	defer shaders_destroy(&shaders)
 
-	// Bug 1: clone_err clones ce.c so format_shader_errors works after destroy_pipeline (including cached errors).
+	// clone_err clones ce.c so format_shader_errors works after destroy_pipeline (including cached errors).
 	bad_binop := Shader_Desc{
 		surface = `vec4 surface(Surface_In s, Params p) {
 	float f = 1.0;
@@ -3619,7 +3620,7 @@ test_shader_round2_fixes :: proc(t: ^testing.T) {
 	defer delete(msg1_cached)
 	testing.expect_value(t, msg1_cached, msg1)
 
-	// Bug 2: unread varying in surface() is still a vertex stage_output and compiles without .Varyings_Missing_Keyword.
+	// unread varying in surface() is still a vertex stage_output and compiles without .Varyings_Missing_Keyword.
 	unread_id, unread_errs := shader(&shaders, {
 		varyings = "varying float v_extra;\n",
 		position = `Vertex_Out position(Vertex_In v, Params p) {
@@ -3632,7 +3633,7 @@ test_shader_round2_fixes :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, unread_id != 0 && len(unread_errs) == 0, "unread varying should compile cleanly: %v", unread_errs)
 
-	// Nit 9: o3d_-prefixed helpers do not collide with user functions; reserved varyings diagnose .Reserved_Name.
+	// o3d_-prefixed helpers do not collide with user functions; reserved varyings diagnose .Reserved_Name.
 	user_helpers_id, user_helpers_errs := shader(&shaders, {
 		params = "float amp;\n",
 		position = `uvec4 vertex_joints() { return uvec4(0u); }
@@ -3665,7 +3666,7 @@ Vertex_Out position(Vertex_In v, Params p) {
 		}
 	}
 
-	// Bug 3: Mirror variant executes surface() (allowing derivatives) before clip-plane discard.
+	// Mirror variant executes surface() (allowing derivatives) before clip-plane discard.
 	msl_shaders := Shaders{formats = {.MSL}}
 	defer shaders_destroy(&msl_shaders)
 	deriv_id, deriv_errs := shader(&msl_shaders, {
@@ -3682,7 +3683,7 @@ Vertex_Out position(Vertex_In v, Params p) {
 		testing.expectf(t, dfdy_idx >= 0 && disc_idx > dfdy_idx, "expected dfdy() before discard_fragment() in MSL (dfdy=%d, discard=%d)", dfdy_idx, disc_idx)
 	}
 
-	// Risk 7: scene_params_bytes handles source slices inside s.param_bytes across grows.
+	// scene_params_bytes handles source slices inside s.param_bytes across grows.
 	sc_grow: Scene
 	defer scene_destroy(&sc_grow)
 	pattern := [64]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64}
@@ -3707,7 +3708,7 @@ Vertex_Out position(Vertex_In v, Params p) {
 	}
 	testing.expect(t, reallocated, "expected param_bytes backing buffer to reallocate during loop")
 
-	// Risk 6: shader_draw_valid rejects unaligned Param_Range offsets for current and opened params.
+	// shader_draw_valid rejects unaligned Param_Range offsets for current and opened params.
 	g: Geometries
 	defer geometries_destroy(&g)
 	textures: Textures
@@ -3736,7 +3737,7 @@ Vertex_Out position(Vertex_In v, Params p) {
 	px_unaligned := software_render(&sw, &sc_grow, &g, &shaders, 16, 16)
 	testing.expect_value(t, px_unaligned[(8 * 16 + 8) * 4 + 3], u8(0))
 
-	// Bug 4: shading_materials clears .Alpha_Mask/.Color_Map/.Alpha_Map on custom draws; alpha_masked_out is false.
+	// shading_materials clears .Alpha_Mask/.Color_Map/.Alpha_Map on custom draws; alpha_masked_out is false.
 	no_pos_id, no_pos_errs := shader(&shaders, {
 		surface = `vec4 surface(Surface_In s, Params p) { return vec4(0.9, 0.2, 0.1, 1.0); }`,
 	})
@@ -3781,7 +3782,7 @@ Vertex_Out position(Vertex_In v, Params p) {
 	lit_px := px_b4[(W / 2 * W + 28) * 4]
 	testing.expectf(t, shad_px < 80 && lit_px > 120, "custom draw with Alpha_Mask+opacity=0 casts solid shadow: shadowed=%d lit=%d", shad_px, lit_px)
 
-	// Bug 3 runtime mirror check with dFdy() shader straddling a reflector plane:
+	// The mirror at run time, a shader using dFdy() straddling a reflector plane:
 	scene_clear(&sc_grow)
 	sc_grow.camera = {position = {0, 1.0, 3.0}, target = {0, 0.3, 0}, fov = 45, near = 0.1, far = 20}
 	sc_grow.reflector = {normal = {0, 1, 0}, scale = 1.0}

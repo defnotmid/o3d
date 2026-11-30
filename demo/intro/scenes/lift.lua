@@ -51,6 +51,6 @@ scene { "Lift", start = score.time("lift"), cue = "lift", render = function(f)
     end)
   end
   if lb >= 6 then
-    ui.chip(1066, 690, "SDL_GPU (Vulkan · Metal) + a software renderer", ui.LINE, ui.PINK, 22, ui.snap(lb - 6))
+    ui.chip(1066, 690, "oplat (Vulkan · Metal) + a software renderer", ui.LINE, ui.PINK, 22, ui.snap(lb - 6))
   end
 end }
