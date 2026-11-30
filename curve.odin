@@ -83,13 +83,10 @@ curve_set_add :: proc(g: ^Geometries, c: ^curves.Contours, fill_rule := curves.F
 // A block of curves' words (`curves.build`'s, or an ovg `Shape`'s
 // `data` with its `origin` and `extent`: a font's glyph from
 // `font_glyph_shape`, in font units with y down) as a curve set, copied.
-// 0 when the block is too short for its header or fills nothing.
+// 0 when they aren't a shape ocurves' readers take (`curves.valid`) or
+// fill nothing.
 curve_set_add_words :: proc(g: ^Geometries, words: []u32, origin: Vec2, extent: f32, fill_rule := curves.Fill_Rule.Non_Zero) -> Curve_Set_Id {
-	if len(words) < curves.HEADER || int(words[6]) > len(words) || !(extent > 0) {
-		return 0
-	}
-	nx, ny := int(words[0]), int(words[1])
-	if nx <= 0 || ny <= 0 || nx > (int(words[6]) - curves.HEADER) / 4 / ny {
+	if !curves.valid(words) || !(extent > 0) {
 		return 0
 	}
 	x0, y0, x1, y1 := curves.bounds(words)

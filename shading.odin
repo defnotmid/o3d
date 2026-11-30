@@ -27,7 +27,7 @@ import curves "deps:ocurves"
 
 // shaders/o3d.frag reads an exact shape's words (its entry's fill rule,
 // curve.odin's CURVE_EVEN_ODD) in this layout of ocurves'.
-#assert(curves.FORMAT == 1, "ocurves' words have another layout than shaders/o3d.frag reads: use the ocurves this o3d's tag names")
+#assert(curves.FORMAT == 2, "ocurves' words have another layout than shaders/o3d.frag reads: use the ocurves this o3d's tag names")
 
 @(private = "file")
 VERTEX_GLSL :: #load("shaders/o3d.vert", string)
