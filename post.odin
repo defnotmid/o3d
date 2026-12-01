@@ -20,7 +20,7 @@ Post_Images :: [Pass_Map]oksl.Channel_Image
 
 // Rows a band of a post pass runs (oksl's batches are 8 x 8).
 @(private = "file")
-POST_ROWS :: 32
+POST_ROWS :: 8
 
 // A thread's working memory for post passes: oksl's registers, and the
 // light of the rows it packs into a frame's pixels (STAGE_ROWS at a time).

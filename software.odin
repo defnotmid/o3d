@@ -39,7 +39,10 @@ SAMPLES :: 4
 SAMPLE_OFFSETS := [SAMPLES]Vec2{{0.375, 0.125}, {0.875, 0.375}, {0.125, 0.625}, {0.625, 0.875}}
 // The samples of a pixel a triangle covers.
 Sample_Mask :: bit_set[0 ..< SAMPLES; u8]
-BAND_ROWS :: 32
+// Rows a band of the draw stage holds: small, so 12 to 24 workers each find
+// work in a frame; even, so a band holds whole 2x2 quads.
+BAND_ROWS :: 8
+#assert(BAND_ROWS % 2 == 0)
 // Rows a fullscreen pass writes into a thread's own buffer at a time, before
 // they are copied into the renderer's tables (oksl's batch height, as the
 // interpreter runs 8 x 8 batches): small, since every thread keeps one.

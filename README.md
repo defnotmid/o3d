@@ -862,7 +862,7 @@ needs), where its shapes would draw garbage.
   in light, before tone mapping.
 - **Software phases,** each spread over the caller's pool: chunks of the
   drawing order (up to 8192 triangles, so one large mesh splits too) are
-  transformed, clipped and counted per band of 32 rows; after a prefix sum
+  transformed, clipped and counted per band of 8 rows; after a prefix sum
   each chunk lists its triangles in the bands, so a band's list keeps the
   drawing order; then each band clears its rows, draws its list and
   resolves its pixels. A frame is the same bytes with or without a pool
