@@ -6,7 +6,7 @@ import "core:os"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
-import xml "xml"
+import "core:encoding/xml"
 
 // 3MF (3D Manufacturing Format) import: reads `.3mf` ZIP archives (`3D/3dmodel.model`
 // and any production-extension sub-model `.model` parts) into the same flat
@@ -114,8 +114,8 @@ threemf_parse :: proc(archive: []u8, geos: ^Geometries, textures: ^Textures = ni
 	if len(archive) < 4 {
 		return {}, .Data_Too_Short
 	}
-	entries, zip_err := zip_read_directory(archive)
-	switch zip_err {
+	b: Threemf_Builder
+	switch zip_open(&b.zip, archive) {
 	case .None:
 	case .Data_Too_Short:
 		return {}, .Data_Too_Short
@@ -124,14 +124,12 @@ threemf_parse :: proc(archive: []u8, geos: ^Geometries, textures: ^Textures = ni
 	case .Corrupt_Zip:
 		return {}, .Corrupt_Zip
 	}
-	root_path := threemf_root_model_path(archive, entries)
+	defer zip_close(&b.zip)
+	root_path := threemf_root_model_path(&b.zip)
 	if root_path == "" {
 		return {}, .Missing_Model
 	}
 
-	b: Threemf_Builder
-	b.archive = archive
-	b.entries = entries
 	b.geos = geos
 	b.textures = textures
 	b.model = &m
@@ -171,8 +169,8 @@ silent_xml_err :: proc(pos: xml.Pos, fmt: string, args: ..any) {}
 // Discovers the primary 3D model part via `_rels/.rels` (relationship type
 // `.../3dmodel`), falling back to `3D/3dmodel.model` or the first `.model` entry.
 @(private = "file")
-threemf_root_model_path :: proc(archive: []u8, entries: []Zip_Entry) -> string {
-	if rels, ok := zip_extract(archive, entries, "_rels/.rels"); ok && len(rels) > 0 {
+threemf_root_model_path :: proc(z: ^Zip_Archive) -> string {
+	if rels, ok := zip_read(z, "_rels/.rels"); ok && len(rels) > 0 {
 		if doc, err := xml.parse_bytes(rels, allocator = context.temp_allocator, error_handler = silent_xml_err); err == .None && doc.element_count > 0 {
 			for el in doc.elements[:doc.element_count] {
 				if el.kind != .Element || !strings.equal_fold(xml_local(el.ident), "Relationship") {
@@ -182,19 +180,19 @@ threemf_root_model_path :: proc(archive: []u8, entries: []Zip_Entry) -> string {
 				rel_type, r_ok := xml_attr(el, "Type")
 				if t_ok && r_ok && strings.has_suffix(strings.to_lower(rel_type, context.temp_allocator), "/3dmodel") {
 					clean := trim_archive_path(target)
-					if _, exists := zip_find(entries, clean); exists {
+					if _, exists := zip_find(z, clean); exists {
 						return clean
 					}
 				}
 			}
 		}
 	}
-	for e in entries {
+	for e in z.entries {
 		if strings.equal_fold(e.name, "3D/3dmodel.model") {
 			return e.name
 		}
 	}
-	for e in entries {
+	for e in z.entries {
 		if strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".model") {
 			return e.name
 		}
@@ -265,8 +263,7 @@ Threemf_Part :: struct {
 
 @(private = "file")
 Threemf_Builder :: struct {
-	archive:     []u8,
-	entries:     []Zip_Entry,
+	zip:         Zip_Archive,
 	geos:        ^Geometries,
 	textures:    ^Textures,
 	model:       ^Model,
@@ -503,7 +500,7 @@ threemf_load_part :: proc(b: ^Threemf_Builder, raw_path: string, is_root := fals
 			return i, .None
 		}
 	}
-	xml_bytes, extracted := zip_extract(b.archive, b.entries, clean)
+	xml_bytes, extracted := zip_read(&b.zip, clean)
 	if !extracted || len(xml_bytes) == 0 {
 		return -1, .Missing_Model
 	}
@@ -645,7 +642,7 @@ threemf_parse_resources :: proc(b: ^Threemf_Builder, part_idx: int, doc: ^xml.Do
 			path, has_path := xml_attr(el, "path")
 			tex_id: Texture_Id
 			if has_path && b.textures != nil {
-				if img_bytes, ok := zip_extract(b.archive, b.entries, path); ok && len(img_bytes) > 0 {
+				if img_bytes, ok := zip_read(&b.zip, path); ok && len(img_bytes) > 0 {
 					tex_id, _ = texture_decode(b.textures, img_bytes)
 				}
 			}

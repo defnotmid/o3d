@@ -54,25 +54,26 @@ usd_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 	// The build's scratch is gone on return: what the model keeps is copied.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	b := Usd_Builder{geos = geos, textures = textures, base_dir = base_dir, m = &m}
+	defer if b.zip.bytes != nil {
+		zip_close(&b.zip)
+	}
 	layer_bytes := bytes
 	if len(bytes) >= 4 && string(bytes[:4]) == "PK\x03\x04" {
-		entries, zerr := zip_read_directory(bytes)
-		if zerr != .None {
+		if zip_open(&b.zip, bytes) != .None {
 			return {}, .Invalid
 		}
-		b.archive, b.entries = bytes, entries
 		layer_bytes = nil
-		for e in entries {
+		for e in b.zip.entries {
 			if !strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".usdc") {
 				continue
 			}
 			l: Budget
 			budget_init(&l, limits)
-			if !budget_take(&l, .Gltf_Buffer_Bytes, int(e.uncomp_size)) {
+			if !budget_take(&l, .Gltf_Buffer_Bytes, e.size) {
 				budget_warn(&l, &m.warnings)
 				return {warnings = m.warnings}, .Limit
 			}
-			layer_bytes, _ = zip_extract(bytes, entries, e.name)
+			layer_bytes, _ = zip_extract(&b.zip, e)
 			break
 		}
 		if layer_bytes == nil {
@@ -112,8 +113,7 @@ Usd_Builder :: struct {
 	geos:       ^Geometries,
 	textures:   ^Textures,
 	base_dir:   string,
-	archive:    []u8,
-	entries:    []Zip_Entry,
+	zip:        Zip_Archive, // a USDZ's members
 	// Every composed prim's sources (path indices, strongest first): a
 	// prim's are a range of it while it and its subtree are built.
 	sources:    [dynamic]i32,
@@ -969,7 +969,7 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 			for k in 0 ..< min(c, 3) {
 				n[k] = normals.values[i + k]
 			}
-			n = linalg.normalize0(n)
+			n = linalg.normalize(n)
 			for k in 0 ..< min(c, 3) {
 				normals.values[i + k] = n[k]
 			}
@@ -1391,9 +1391,9 @@ image :: proc(b: ^Usd_Builder, asset: string) -> Texture_Id {
 	}
 	data: []u8
 	owned := false
-	if b.archive != nil {
-		if e, ok := zip_find(b.entries, path); ok && budget_take(&b.l.budget, .Gltf_Buffer_Bytes, int(e.uncomp_size)) {
-			data, _ = zip_extract(b.archive, b.entries, path)
+	if b.zip.bytes != nil {
+		if e, ok := zip_find(&b.zip, path); ok && budget_take(&b.l.budget, .Gltf_Buffer_Bytes, e.size) {
+			data, _ = zip_extract(&b.zip, e)
 		}
 	} else {
 		full := strings.concatenate({b.base_dir, "/", path}, context.temp_allocator) if b.base_dir != "" else path

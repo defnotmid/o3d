@@ -2049,7 +2049,7 @@ Mirror_View :: struct {
 // is in front of it and a surface that shows it (`.Reflection` in
 // `materials`, the frame's shading materials) is in view.
 mirror_view :: proc(scene: ^Scene, materials: []Shading_Material, geos: ^Geometries, view, proj: Mat4, width, height: int, exp: ^Expanded_Draws) -> (mv: Mirror_View, ok: bool) {
-	n := linalg.normalize0(scene.reflector.normal)
+	n := linalg.normalize(scene.reflector.normal)
 	if n == {} {
 		return
 	}

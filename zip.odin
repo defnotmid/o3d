@@ -1,12 +1,20 @@
 package o3d
 
-import "core:compress/deflate"
+import "core:archive"
+import "core:archive/zip"
 import "core:strings"
 
-// A flat ZIP reader for the formats that are archives (3MF, USDZ): the
-// central directory as a table of entries, and an entry's bytes (stored
-// ones borrowed from the archive, deflated ones inflated into the temp
-// allocator).
+// The formats that are ZIP archives (3MF, USDZ), held in memory and read
+// with core:archive/zip: its members as a table, found by path ignoring
+// case (OPC part names); stored ones borrowed from the archive's bytes
+// (USDZ's layers, stored and aligned for that), others decompressed by zip,
+// which checks their CRC, into the temp allocator.
+@(private)
+Zip_Archive :: struct {
+	reader:  zip.Reader,
+	bytes:   []u8,
+	entries: []Zip_Entry,
+}
 
 @(private)
 Zip_Error :: enum u8 {
@@ -16,24 +24,92 @@ Zip_Error :: enum u8 {
 	Corrupt_Zip,
 }
 
-
 @(private)
 Zip_Entry :: struct {
-	name:        string,
-	method:      u16,
-	comp_size:   u32,
-	uncomp_size: u32,
-	data_offset: u32,
+	name:     string, // its path; lasts until zip_close
+	handle:   archive.Handle,
+	size:     int, // its bytes, uncompressed
+	// Where its bytes are in the archive when stored as they are, or -1
+	// when zip has to decompress them.
+	in_place: int,
+}
+
+// Reads `bytes`' central directory into `z`, in the temp allocator; `z`
+// borrows `bytes` until `zip_close`.
+@(private)
+zip_open :: proc(z: ^Zip_Archive, bytes: []u8) -> Zip_Error {
+	if err := zip.open_from_bytes(&z.reader, bytes, allocator = context.temp_allocator); err != nil {
+		#partial switch e in err {
+		case archive.Zip_Error:
+			#partial switch e {
+			case .End_Not_Found:
+				return .Not_Zip
+			case .Truncated:
+				return .Data_Too_Short
+			}
+		}
+		return .Corrupt_Zip
+	}
+	z.bytes = bytes
+	list := make([dynamic]Zip_Entry, 0, zip.info(&z.reader).member_count, context.temp_allocator)
+	it := zip.iterator_create(&z.reader)
+	defer zip.iterator_destroy(&it)
+	for fi in zip.iterate(&it) {
+		if fi.type != .Regular || !fi.supported {
+			continue
+		}
+		e := zip.current_entry(&it)
+		in_place := -1
+		if e.method == .Store && !fi.encrypted && e.data_offset >= 0 && fi.compressed_size == fi.size {
+			in_place = int(e.data_offset)
+		}
+		append(&list, Zip_Entry{name = fi.path, handle = fi.handle, size = int(fi.size), in_place = in_place})
+	}
+	if _, ierr := zip.iterator_error(&it); ierr != nil {
+		zip.close(&z.reader)
+		return .Corrupt_Zip
+	}
+	z.entries = list[:]
+	return .None
 }
 
 @(private)
-u16_le :: #force_inline proc "contextless" (b: []u8, off: int) -> u16 {
-	return u16(b[off]) | (u16(b[off + 1]) << 8)
+zip_close :: proc(z: ^Zip_Archive) {
+	zip.close(&z.reader)
+	z^ = {}
 }
 
+// The member at `path`, ignoring case and a leading `/` (false: none).
 @(private)
-u32_le :: #force_inline proc "contextless" (b: []u8, off: int) -> u32 {
-	return u32(b[off]) | (u32(b[off + 1]) << 8) | (u32(b[off + 2]) << 16) | (u32(b[off + 3]) << 24)
+zip_find :: proc(z: ^Zip_Archive, path: string) -> (Zip_Entry, bool) {
+	clean := trim_archive_path(path)
+	if clean == "" {
+		return {}, false
+	}
+	for e in z.entries {
+		if strings.equal_fold(e.name, clean) {
+			return e, true
+		}
+	}
+	return {}, false
+}
+
+// `e`'s bytes: borrowed from the archive when stored, else decompressed and
+// checked into the temp allocator (false: they are not what the archive
+// says).
+@(private)
+zip_extract :: proc(z: ^Zip_Archive, e: Zip_Entry) -> (data: []u8, ok: bool) {
+	if e.in_place >= 0 {
+		return z.bytes[e.in_place:][:e.size], true
+	}
+	out := make([dynamic]u8, context.temp_allocator)
+	if non_zero_reserve(&out, e.size) != nil {
+		return nil, false
+	}
+	if zip.extract_to_dynamic(&z.reader, e.handle, &out) != nil {
+		return nil, false
+	}
+	return out[:], true
 }
 
 @(private)
@@ -45,114 +121,9 @@ trim_archive_path :: #force_inline proc "contextless" (p: string) -> string {
 	return s
 }
 
+// The bytes of the member at `path` (zip_find, then zip_extract).
 @(private)
-zip_read_directory :: proc(archive: []u8) -> (entries: []Zip_Entry, err: Zip_Error) {
-	if len(archive) < 4 {
-		return nil, .Data_Too_Short
-	}
-	if u32_le(archive, 0) != 0x04034b50 && u32_le(archive, 0) != 0x06054b50 {
-		return nil, .Not_Zip
-	}
-	if len(archive) < 22 {
-		return nil, .Data_Too_Short
-	}
-	// Scan backwards for the End of Central Directory record (0x06054b50).
-	eocd := -1
-	min_off := max(0, len(archive) - 22 - 65535)
-	for i := len(archive) - 22; i >= min_off; i -= 1 {
-		if u32_le(archive, i) == 0x06054b50 {
-			eocd = i
-			break
-		}
-	}
-	if eocd < 0 {
-		return nil, .Not_Zip
-	}
-	count := int(u16_le(archive, eocd + 10))
-	cd_offset := int(u32_le(archive, eocd + 16))
-	if cd_offset < 0 || cd_offset > len(archive) {
-		return nil, .Corrupt_Zip
-	}
-	list := make([dynamic]Zip_Entry, 0, count, context.temp_allocator)
-	pos := cd_offset
-	for _ in 0 ..< count {
-		if pos + 46 > len(archive) || u32_le(archive, pos) != 0x02014b50 {
-			return nil, .Corrupt_Zip
-		}
-		method := u16_le(archive, pos + 10)
-		comp_size := u32_le(archive, pos + 20)
-		uncomp_size := u32_le(archive, pos + 24)
-		name_len := int(u16_le(archive, pos + 28))
-		extra_len := int(u16_le(archive, pos + 30))
-		comment_len := int(u16_le(archive, pos + 32))
-		lh_off := int(u32_le(archive, pos + 42))
-		if pos + 46 + name_len + extra_len + comment_len > len(archive) {
-			return nil, .Corrupt_Zip
-		}
-		name := trim_archive_path(string(archive[pos + 46 : pos + 46 + name_len]))
-		pos += 46 + name_len + extra_len + comment_len
-
-		if lh_off < 0 || lh_off + 30 > len(archive) || u32_le(archive, lh_off) != 0x04034b50 {
-			return nil, .Corrupt_Zip
-		}
-		lh_name_len := int(u16_le(archive, lh_off + 26))
-		lh_extra_len := int(u16_le(archive, lh_off + 28))
-		data_off := lh_off + 30 + lh_name_len + lh_extra_len
-		if data_off < 0 || data_off + int(comp_size) > len(archive) {
-			return nil, .Corrupt_Zip
-		}
-		append(&list, Zip_Entry {
-			name        = name,
-			method      = method,
-			comp_size   = comp_size,
-			uncomp_size = uncomp_size,
-			data_offset = u32(data_off),
-		})
-	}
-	return list[:], .None
-}
-
-// The entry at `path` (false: none).
-@(private)
-zip_find :: proc(entries: []Zip_Entry, path: string) -> (Zip_Entry, bool) {
-	clean := trim_archive_path(path)
-	for e in entries {
-		if clean != "" && strings.equal_fold(e.name, clean) {
-			return e, true
-		}
-	}
-	return {}, false
-}
-
-@(private)
-zip_extract :: proc(archive: []u8, entries: []Zip_Entry, path: string) -> (data: []u8, ok: bool) {
-	clean := trim_archive_path(path)
-	if clean == "" {
-		return nil, false
-	}
-	for e in entries {
-		if !strings.equal_fold(e.name, clean) {
-			continue
-		}
-		comp := archive[e.data_offset : e.data_offset + e.comp_size]
-		switch e.method {
-		case 0: // Stored
-			if e.comp_size != e.uncomp_size {
-				return nil, false
-			}
-			return comp, true
-		case 8: // Deflated
-			if e.uncomp_size == 0 {
-				return nil, true
-			}
-			out := make([dynamic]u8, context.temp_allocator)
-			if deflate.inflate_raw(&out, comp, int(e.uncomp_size), allocator = context.temp_allocator) != nil {
-				return nil, false
-			}
-			return out[:], true
-		case:
-			return nil, false
-		}
-	}
-	return nil, false
+zip_read :: proc(z: ^Zip_Archive, path: string) -> (data: []u8, ok: bool) {
+	e := zip_find(z, path) or_return
+	return zip_extract(z, e)
 }

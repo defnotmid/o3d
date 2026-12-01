@@ -130,27 +130,27 @@ push_glsl_type :: proc(field: ^runtime.Type_Info) -> (name: string, count: int) 
 	}
 	ti := runtime.type_info_base(field)
 	#partial switch v in ti.variant {
-	case runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Float:
 		assert(ti.size == 4)
 		return "float", 0
-	case runtime.Type_Info_Integer:
+	case ^runtime.Type_Info_Integer:
 		assert(ti.size == 4)
 		return "int" if v.signed else "uint", 0
-	case runtime.Type_Info_Matrix:
+	case ^runtime.Type_Info_Matrix:
 		assert(v.row_count == 4 && v.column_count == 4 && v.elem.size == 4)
 		return "mat4", 0
-	case runtime.Type_Info_Enumerated_Array:
+	case ^runtime.Type_Info_Enumerated_Array:
 		inner, n := push_glsl_type(v.elem)
 		assert(n == 0, "arrays of arrays of vectors only")
 		return inner, v.count
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		elem := runtime.type_info_base(v.elem)
 		handles := v.elem.id == Gpu_Texture || v.elem.id == Gpu_Sampler
 		#partial switch e in elem.variant {
-		case runtime.Type_Info_Float:
+		case ^runtime.Type_Info_Float:
 			assert(elem.size == 4 && v.count >= 2 && v.count <= 4)
 			return vector_name("vec", v.count), 0
-		case runtime.Type_Info_Integer:
+		case ^runtime.Type_Info_Integer:
 			switch {
 			case handles:
 			// An array of them, below.

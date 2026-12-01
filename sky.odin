@@ -50,8 +50,8 @@ sky_terms :: proc "contextless" (sky: Sky) -> (k: Sky_Terms) {
 	CUTOFF_ANGLE :: 1.6110731556870734 // pi / 1.95: the earth's shadow
 	STEEPNESS :: 1.5
 	EE :: 1000.0
-	k.sun = linalg.normalize0(sky.sun)
-	k.up = linalg.normalize0(sky.up)
+	k.sun = linalg.normalize(sky.sun)
+	k.up = linalg.normalize(sky.up)
 	zenith_cos := clamp(linalg.dot(k.sun, k.up), -1, 1)
 	k.sun_e = EE * max(0, 1 - math.exp(-((CUTOFF_ANGLE - math.acos(zenith_cos)) / STEEPNESS)))
 	// three.js's fade by the sun's height over 450000 (its position's y; a

@@ -1,5 +1,8 @@
 package o3d
 
+import "core:archive"
+import "core:archive/zip"
+import "core:bytes"
 import "core:encoding/base64"
 import "core:fmt"
 import "core:math"
@@ -928,68 +931,26 @@ Test_Zip_Entry :: struct {
 	data: string,
 }
 
+// Builds a ZIP archive in memory with core:archive/zip's writer, its
+// members deflated (as 3MF writers do) unless `method` says otherwise.
 @(private = "file")
-put_u16_le :: proc(buf: ^[dynamic]u8, v: u16) {
-	append(buf, u8(v), u8(v >> 8))
-}
-
-@(private = "file")
-put_u32_le :: proc(buf: ^[dynamic]u8, v: u32) {
-	append(buf, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
-}
-
-// Builds a minimal Stored (method 0) ZIP archive in memory for testing `.3mf`.
-@(private = "file")
-make_test_zip :: proc(entries: []Test_Zip_Entry, allocator := context.temp_allocator) -> []u8 {
-	buf := make([dynamic]u8, 0, 1024, allocator)
-	offsets := make([]u32, len(entries), context.temp_allocator)
-	for e, i in entries {
-		offsets[i] = u32(len(buf))
-		put_u32_le(&buf, 0x04034b50) // LFH signature
-		put_u16_le(&buf, 20)         // version needed
-		put_u16_le(&buf, 0)          // flags
-		put_u16_le(&buf, 0)          // method = 0 (stored)
-		put_u16_le(&buf, 0)          // mod time
-		put_u16_le(&buf, 0)          // mod date
-		put_u32_le(&buf, 0)          // crc32
-		put_u32_le(&buf, u32(len(e.data)))
-		put_u32_le(&buf, u32(len(e.data)))
-		put_u16_le(&buf, u16(len(e.name)))
-		put_u16_le(&buf, 0)          // extra len
-		append(&buf, ..transmute([]u8)e.name)
-		append(&buf, ..transmute([]u8)e.data)
+make_test_zip :: proc(entries: []Test_Zip_Entry, method := archive.Method.Deflate, allocator := context.temp_allocator) -> []u8 {
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 1024, allocator)
+	zw: zip.Writer
+	err := zip.create_from_stream(&zw, bytes.buffer_to_stream(&buf), {method = method, deterministic = true}, context.temp_allocator)
+	for e in entries {
+		if err != nil {
+			break
+		}
+		err = zip.write_entry(&zw, e.name, transmute([]u8)e.data)
 	}
-	cd_offset := u32(len(buf))
-	for e, i in entries {
-		put_u32_le(&buf, 0x02014b50) // CDH signature
-		put_u16_le(&buf, 20)         // version made by
-		put_u16_le(&buf, 20)         // version needed
-		put_u16_le(&buf, 0)          // flags
-		put_u16_le(&buf, 0)          // method = 0 (stored)
-		put_u16_le(&buf, 0)          // mod time
-		put_u16_le(&buf, 0)          // mod date
-		put_u32_le(&buf, 0)          // crc32
-		put_u32_le(&buf, u32(len(e.data)))
-		put_u32_le(&buf, u32(len(e.data)))
-		put_u16_le(&buf, u16(len(e.name)))
-		put_u16_le(&buf, 0)          // extra len
-		put_u16_le(&buf, 0)          // comment len
-		put_u16_le(&buf, 0)          // disk start
-		put_u16_le(&buf, 0)          // internal attr
-		put_u32_le(&buf, 0)          // external attr
-		put_u32_le(&buf, offsets[i])
-		append(&buf, ..transmute([]u8)e.name)
+	if err == nil {
+		err = zip.commit(&zw)
 	}
-	cd_size := u32(len(buf)) - cd_offset
-	put_u32_le(&buf, 0x06054b50) // EOCD signature
-	put_u16_le(&buf, 0)
-	put_u16_le(&buf, 0)
-	put_u16_le(&buf, u16(len(entries)))
-	put_u16_le(&buf, u16(len(entries)))
-	put_u32_le(&buf, cd_size)
-	put_u32_le(&buf, cd_offset)
-	put_u16_le(&buf, 0)
-	return buf[:]
+	zip.close(&zw)
+	fmt.assertf(err == nil, "make_test_zip: %v", err)
+	return bytes.buffer_to_bytes(&buf)
 }
 
 @(test)
@@ -1204,31 +1165,36 @@ test_threemf_node_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(cut.warnings), 1)
 }
 
-// A deflated entry inflates to its declared size; a declared size it does
-// not fit is refused.
+// A deflated member comes back as it was written, found by its path in any
+// case; one whose CRC-32 does not match is refused.
 @(test)
 test_zip_deflated :: proc(t: ^testing.T) {
-	// "o3d zip entry " 40 times, raw deflate.
-	packed := []u8{0xcb, 0x37, 0x4e, 0x51, 0xa8, 0xca, 0x2c, 0x50, 0x48, 0xcd, 0x2b, 0x29, 0xaa, 0x54, 0xc8, 0x1f, 0xe5, 0x8d, 0xf2, 0xf0, 0xf2, 0x00}
-	archive := make_test_zip({{name = "a", data = string(packed)}})
-	// make_test_zip stores: the entry's method (at the local and central
-	// headers) and size in the central directory are set here.
-	entries, err := zip_read_directory(archive)
-	testing.expect_value(t, err, Zip_Error.None)
-	if len(entries) != 1 {
-		return
-	}
-	entries[0].method = 8
-	entries[0].uncomp_size = 560
-	got, ok := zip_extract(archive, entries, "a")
+	text := strings.repeat("o3d zip entry ", 40, context.temp_allocator)
+	packed := make_test_zip({{name = "a", data = text}})
+	z: Zip_Archive
+	testing.expect_value(t, zip_open(&z, packed), Zip_Error.None)
+	e, found := zip_find(&z, "A")
+	testing.expect(t, found && e.in_place < 0, "the member is found, and is not stored")
+	got, ok := zip_extract(&z, e)
 	testing.expect(t, ok)
-	testing.expect_value(t, len(got), 560)
-	if len(got) == 560 {
-		testing.expect_value(t, string(got[546:]), "o3d zip entry ")
+	testing.expect_value(t, string(got), text)
+	zip_close(&z)
+
+	// The member's CRC-32 in the central directory (no archive comment:
+	// the end record is the last 22 bytes) flipped.
+	bad := make([]u8, len(packed), context.temp_allocator)
+	copy(bad, packed)
+	end := len(bad) - 22
+	cd := int(bad[end + 16]) | int(bad[end + 17]) << 8 | int(bad[end + 18]) << 16 | int(bad[end + 19]) << 24
+	bad[cd + 16] ~= 0xff
+	zb: Zip_Archive
+	refused := zip_open(&zb, bad) != .None
+	if !refused {
+		_, read := zip_read(&zb, "a")
+		refused = !read
+		zip_close(&zb)
 	}
-	entries[0].uncomp_size = 100
-	_, small := zip_extract(archive, entries, "a")
-	testing.expect(t, !small)
+	testing.expect(t, refused, "a member whose CRC-32 does not match is refused")
 }
 
 // Verifies 3MF crease-angle normal smoothing: faces meeting at < 60° share

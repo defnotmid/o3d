@@ -494,7 +494,7 @@ lathe :: proc(g: ^Geometries, points: []Vec2, segments := 12, phi_start: f32 = 0
 		}
 		d := points[j + 1] - points[j]
 		cur := Vec2{d.y, -d.x}
-		normals[j] = linalg.normalize0(cur if j == 0 else cur + prev)
+		normals[j] = linalg.normalize(cur if j == 0 else cur + prev)
 		prev = cur
 	}
 	clear(&g.scratch.vertices)
@@ -657,7 +657,7 @@ build_rounded_box :: proc(p: [PARAMS]f32, verts: ^[dynamic]Vertex, idx: ^[dynami
 		}
 		t := n
 		t[flat_axis] = 0
-		t = linalg.normalize0(t)
+		t = linalg.normalize(t)
 		arc_uv := 0.5 * arc / denom
 		arc_angle := 1 - math.acos(clamp(linalg.dot(t, face), -1, 1)) / (math.PI / 4)
 		if sign[uv_axis] > 0 {
@@ -668,7 +668,7 @@ build_rounded_box :: proc(p: [PARAMS]f32, verts: ^[dynamic]Vertex, idx: ^[dynami
 	X, Y, Z :: 0, 1, 2
 	for &v, i in verts {
 		sign := linalg.sign(v.position)
-		n := linalg.normalize0(v.position - sign * half_step)
+		n := linalg.normalize(v.position - sign * half_step)
 		v.position = corner * sign + n * r
 		v.normal = n
 		switch i / face_verts {

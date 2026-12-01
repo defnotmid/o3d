@@ -10,9 +10,10 @@ USD_PARTS :: #load("testdata/usd_parts.usdz")
 // The layer's tables and values, compressed arrays among them.
 @(test)
 test_usd_read_layer :: proc(t: ^testing.T) {
-	entries, zerr := zip_read_directory(USD_PARTS)
-	testing.expect_value(t, zerr, Zip_Error.None)
-	bytes, ok := zip_extract(USD_PARTS, entries, "parts.usdc")
+	z: Zip_Archive
+	testing.expect_value(t, zip_open(&z, USD_PARTS), Zip_Error.None)
+	defer zip_close(&z)
+	bytes, ok := zip_read(&z, "parts.usdc")
 	testing.expect(t, ok, "the layer is in the USDZ")
 	l, err := usd_read_layer(bytes)
 	defer usd_layer_destroy(&l)
@@ -161,8 +162,10 @@ test_usd_errors :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, parse(nil, &geos), Usd_Error.Empty)
 	testing.expect_value(t, parse(transmute([]u8)string("#usda 1.0\n"), &geos), Usd_Error.Not_Usdc)
-	entries, _ := zip_read_directory(USD_PARTS)
-	layer, _ := zip_extract(USD_PARTS, entries, "parts.usdc")
+	z: Zip_Archive
+	zip_open(&z, USD_PARTS)
+	defer zip_close(&z)
+	layer, _ := zip_read(&z, "parts.usdc")
 	testing.expect_value(t, parse(layer[:len(layer) - 100], &geos), Usd_Error.Invalid)
 	old := make([]u8, len(layer), context.temp_allocator)
 	copy(old, layer)
@@ -171,14 +174,10 @@ test_usd_errors :: proc(t: ^testing.T) {
 	// A USDZ with only its textures.
 	no_layer := make([]u8, len(USD_PARTS), context.temp_allocator)
 	copy(no_layer, USD_PARTS)
-	for e in entries {
-		if e.name == "parts.usdc" {
-			// Rename the central directory's entry.
-			for i in 0 ..< len(no_layer) - 10 {
-				if string(no_layer[i:][:10]) == "parts.usdc" {
-					no_layer[i + 6] = 'x'
-				}
-			}
+	// Rename the layer, in its local header and the central directory.
+	for i in 0 ..< len(no_layer) - 10 {
+		if string(no_layer[i:][:10]) == "parts.usdc" {
+			no_layer[i + 6] = 'x'
 		}
 	}
 	testing.expect_value(t, parse(no_layer, &geos), Usd_Error.No_Layer)
