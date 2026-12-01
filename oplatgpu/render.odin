@@ -287,6 +287,11 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 	sweep_retired(g)
 	use_resolve(g, &job.use)
 
+	// Every texture made from here is initialized in the upload recorder,
+	// submitted on the way out (if begun), before any record that first uses
+	// one; the job's are retired no sooner than that submit is done.
+	defer upload_submit(g, &job.use)
+
 	if !ensure_targets(g, width, height) {
 		return .Out_Of_Memory
 	}
@@ -682,7 +687,7 @@ record_motion_blur :: proc(g: ^GPU, t: ^Motion_Tables, rec: ^gpu.Recorder, color
 
 	mc := o3d.motion_chain(int(width), int(height), params)
 	tiles := [2]u32{u32(mc.tiles_w), u32(mc.tiles_h)}
-	if !ensure_motion_maps(g, &t.maps, &t.use, width, height, u32(mc.tile), tiles) {
+	if !ensure_motion_maps(g, rec, &t.maps, &t.use, width, height, u32(mc.tile), tiles) {
 		return .Out_Of_Memory
 	}
 
@@ -818,10 +823,8 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 		return nil
 	}
 
-	if g.upload_point != 0 {
-		gpu.wait(g.device, g.upload_point)
-		g.upload_point = 0
-	}
+	// Begun once the last upload is done, so the slab is free to refill.
+	upload_begin(g)
 	if total_bytes > g.upload_capacity || g.upload_slab == 0 {
 		cap_bytes := max(total_bytes, g.upload_capacity * 2, 1 << 20)
 		if g.upload_slab != 0 {
@@ -839,9 +842,9 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 		g.upload_capacity = cap_bytes
 	}
 
-	// Phase 2: everything allocated; copy into staging slab and record uploads.
+	// Phase 2: everything allocated; copy into staging slab and record uploads
+	// (into g.upload_rec, which prepare submits).
 	cpu := gpu.slab_cpu(g.device, g.upload_slab)
-	gpu.begin(&g.upload_rec)
 	at: u32
 
 	for p in Pool {
@@ -872,6 +875,7 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 			} else {
 				mem.copy(&cpu[at], raw_data(textures.texels[tex.first_texel:]), int(byte_size))
 			}
+			gpu.texture_init(&g.upload_rec, gpu_tex)
 			for l in u32(0) ..< tex.levels {
 				mw, mh := max(tex.width >> l, 1), max(tex.height >> l, 1)
 				mip_off := (tex.mips[l] - tex.first_texel) * texel_size
@@ -881,10 +885,52 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 		}
 	}
 
-	gpu.barrier(&g.upload_rec, {.Copy}, {.Vertex, .Fragment, .Copy})
-	g.upload_point = gpu.submit(&g.upload_rec)
-	use_note_point(&g.use, g.upload_point)
+	// Only after copies: with none, a barrier would take the inits of the
+	// textures prepare made, ordering them before these stages alone; the
+	// submit orders them before every stage they can be used in.
+	if at > 0 {
+		gpu.barrier(&g.upload_rec, {.Copy}, {.Vertex, .Fragment, .Copy})
+	}
 	return nil
+}
+
+// Textures prepare made, initialized in g.upload_rec (submitted on
+// prepare's way out, before any record that first uses them), once all of a
+// group exist: a texture destroyed with its init still in the recorder would
+// be named by the submit.
+@(private)
+inits :: proc(g: ^GPU, texs: ..gpu.Texture) {
+	for t in texs {
+		if t != 0 {
+			gpu.texture_init(upload_begin(g), t)
+		}
+	}
+}
+
+// g.upload_rec, begun if it isn't yet. oplat begins a recorder again only
+// once its last submit is done (on Vulkan, begin resets its one command
+// pool), so this waits for that first; prepare and target begin it only
+// when they have work for it, and most frames have none.
+@(private)
+upload_begin :: proc(g: ^GPU) -> ^gpu.Recorder {
+	if !g.uploading {
+		gpu.wait(g.device, g.upload_rec.point)
+		gpu.begin(&g.upload_rec)
+		g.uploading = true
+	}
+	return &g.upload_rec
+}
+
+// Submits g.upload_rec if upload_begin began it, noting its point on g.use
+// and on u, the Use the textures it initialized are retired against.
+@(private)
+upload_submit :: proc(g: ^GPU, u: ^Use) {
+	if g.uploading {
+		g.uploading = false
+		pt := gpu.submit(&g.upload_rec)
+		use_note_point(&g.use, pt)
+		use_note_point(u, pt)
+	}
 }
 
 // ---- job slab allocation & packing ------------------------------------------------------
@@ -1584,8 +1630,10 @@ light_pass :: proc(g: ^GPU, job: ^Job, rec: ^gpu.Recorder, w, h: u32, clear_colo
 
 // ---- offscreen job target pools (retired against the job's tracked uses) ---------
 
+// New maps are initialized in rec, or in the upload recorder when rec is nil
+// (from prepare).
 @(private = "file")
-ensure_motion_maps :: proc(g: ^GPU, m: ^Motion_Maps, u: ^Use, w, h, tile: u32, tiles: [2]u32) -> bool {
+ensure_motion_maps :: proc(g: ^GPU, rec: ^gpu.Recorder, m: ^Motion_Maps, u: ^Use, w, h, tile: u32, tiles: [2]u32) -> bool {
 	if m.size == {w, h, tile} && m.tiles != 0 {
 		return true
 	}
@@ -1609,6 +1657,7 @@ ensure_motion_maps :: proc(g: ^GPU, m: ^Motion_Maps, u: ^Use, w, h, tile: u32, t
 	}
 	for ptr, k in targets {
 		ptr^ = next[k]
+		gpu.texture_init(rec if rec != nil else upload_begin(g), next[k])
 	}
 	m.size = {w, h, tile}
 	return true
@@ -1628,6 +1677,7 @@ ensure_shadow :: proc(g: ^GPU, job: ^Job, idx: int, size: u32) -> bool {
 		return false
 	}
 	job.shadow_maps[idx], job.shadow_depths[idx], job.shadow_sizes[idx] = m, d, size
+	inits(g, m, d)
 	return true
 }
 
@@ -1652,6 +1702,7 @@ ensure_depth :: proc(g: ^GPU, job: ^Job, w, h: u32) -> bool {
 		return false
 	}
 	job.depth_map, job.depth_buffer, job.depth_size = m, d, {w, h}
+	inits(g, m, d)
 	return true
 }
 
@@ -1671,6 +1722,7 @@ ensure_motion :: proc(g: ^GPU, job: ^Job, w, h: u32, motion: bool, cam: o3d.Came
 			return false
 		}
 		job.velocity_map, job.nearness_map, job.velocity_size = v, n, {w, h}
+		inits(g, v, n)
 	}
 	if !motion {
 		return true
@@ -1683,8 +1735,9 @@ ensure_motion :: proc(g: ^GPU, job: ^Job, w, h: u32, motion: bool, cam: o3d.Came
 			return false
 		}
 		job.blurred, job.blurred_size = b, {w, h}
+		inits(g, b)
 	}
-	return ensure_motion_maps(g, &job.motion_maps, &job.use, w, h, tile, tiles)
+	return ensure_motion_maps(g, nil, &job.motion_maps, &job.use, w, h, tile, tiles)
 }
 
 @(private = "file")
@@ -1718,6 +1771,7 @@ ensure_snapshot :: proc(g: ^GPU, job: ^Job, w, h: u32) -> bool {
 	}
 	job.snapshot_views = views
 	job.snapshot_tex, job.snapshot_levels, job.snapshot_size = tex, levels, {w, h}
+	inits(g, tex)
 	return true
 }
 
@@ -1769,6 +1823,7 @@ ensure_reflection :: proc(g: ^GPU, job: ^Job, w, h, levels: u32) -> bool {
 	}
 	job.reflection_tex, job.reflection_views = tex, views
 	job.runs_tex, job.runs_views = runs, runs_views
+	inits(g, tex, runs)
 	job.reflection_size = {w, h, levels}
 	return true
 }
@@ -1820,11 +1875,13 @@ ensure_bloom :: proc(g: ^GPU, job: ^Job, w, h: u32, levels: int) -> bool {
 	for k in 0 ..< levels {
 		if new_levels[k] != 0 {
 			job.bloom_levels[k] = new_levels[k]
+			inits(g, new_levels[k])
 		}
 	}
 	if need_across {
 		retire_texture(g, job.bloom_across, &job.use)
 		job.bloom_across = new_across
+		inits(g, new_across)
 		job.bloom_across_level = levels - 1
 	}
 	job.bloom_size = {w, h}
@@ -1862,6 +1919,7 @@ ensure_focus :: proc(g: ^GPU, job: ^Job, w, h: u32) -> bool {
 		tables[i] = t
 	}
 	job.focus_tables = tables
+	inits(g, ..tables[:])
 	job.focus_size = {w, h}
 	return true
 }

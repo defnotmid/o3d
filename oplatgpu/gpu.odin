@@ -196,7 +196,8 @@ GPU :: struct {
 	upload_rec:   gpu.Recorder,
 	readback_rec: gpu.Recorder,
 	render_rec:   gpu.Recorder,
-	upload_point: gpu.Timeline,
+	// upload_rec is begun (upload_begin) and not yet submitted.
+	uploading:    bool,
 
 	recorders: [dynamic]Recorder_Slot,
 	use:       Use,
@@ -341,6 +342,8 @@ init :: proc(g: ^GPU, device: ^gpu.Device = nil, debug := false) -> (err: o3d.Er
 		return .Out_Of_Memory
 	}
 	gpu.begin(&g.upload_rec)
+	gpu.texture_init(&g.upload_rec, g.dummy_frame)
+	gpu.texture_init(&g.upload_rec, g.dummy_white)
 	gpu.pass_begin(&g.upload_rec, {colors = {{texture = g.dummy_frame, load = .Clear, store = .Store}, {}, {}, {}}})
 	gpu.viewport(&g.upload_rec, {0, 0, 1, 1})
 	gpu.scissor(&g.upload_rec, {0, 0, 1, 1})
@@ -350,7 +353,7 @@ init :: proc(g: ^GPU, device: ^gpu.Device = nil, debug := false) -> (err: o3d.Er
 	gpu.scissor(&g.upload_rec, {0, 0, 1, 1})
 	gpu.pass_end(&g.upload_rec)
 	gpu.barrier(&g.upload_rec, {.Color_Output}, {.Fragment})
-	g.upload_point = gpu.submit(&g.upload_rec)
+	gpu.submit(&g.upload_rec)
 	return nil
 }
 
@@ -670,6 +673,11 @@ target :: proc(g: ^GPU, width, height: u32) -> gpu.Texture {
 	if err != .None {
 		return 0
 	}
+	// Its init in a submit of its own, waited for: the texture is the host's,
+	// to destroy whenever its own uses allow, even before any.
+	gpu.texture_init(upload_begin(g), t)
+	upload_submit(g, &g.use)
+	gpu.wait(g.device, g.upload_rec.point)
 	return t
 }
 
@@ -685,6 +693,11 @@ depth_image_target :: proc(g: ^GPU, width, height: u32) -> gpu.Texture {
 	if err != .None {
 		return 0
 	}
+	// Its init in a submit of its own, waited for: the texture is the host's,
+	// to destroy whenever its own uses allow, even before any.
+	gpu.texture_init(upload_begin(g), t)
+	upload_submit(g, &g.use)
+	gpu.wait(g.device, g.upload_rec.point)
 	return t
 }
 
@@ -1040,6 +1053,7 @@ ensure_targets :: proc(g: ^GPU, w, h: u32) -> bool {
 		return false
 	}
 	g.color, g.resolved, g.depth_tex, g.output, g.capacity = c, r, d, o, size
+	inits(g, c, r, d, o)
 	if had_runs {
 		return ensure_runs(g)
 	}
@@ -1071,6 +1085,7 @@ ensure_runs :: proc(g: ^GPU) -> bool {
 		return false
 	}
 	g.runs_target, g.runs_resolved = rt, rr
+	inits(g, rt, rr)
 	return true
 }
 

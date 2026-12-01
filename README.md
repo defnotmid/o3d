@@ -380,7 +380,7 @@ append(&scene.draws, o3d.Draw{o3d.sphere(&geos, 1), o3d.compose(), w})
 // GPU (o3d/oplatgpu): borrows the host's gpu.Device (one per process), or makes one
 g: oplatgpu.GPU
 oplatgpu.init(&g, device)
-out := oplatgpu.target(&g, 1920, 1080)
+out := oplatgpu.target(&g, 1920, 1080)   // initialized (gpu.texture_init) in a submit of o3d's own, waited for; so is depth_image_target's
 oplatgpu.render(&g, &scene, &geos, &shaders, out, 1920, 1080, &rec, &textures)   // or nil rec: submit and wait
 // The host begins and submits `rec`. o3d keeps a pointer to each recorder it recorded into, so
 // it stays at its address until it is submitted (or destroyed) and then
@@ -390,7 +390,7 @@ oplatgpu.destroy(&g)   // after every Job and Motion_Tables, with no recorder le
 
 // A texture whose pixels change every frame (a video) and are already on the GPU:
 clip := o3d.texture_add_external(&textures, 1280, 720)   // once; a map like any other
-oplatgpu.texture_set_external(&g, &textures, clip, frame_texture)     // before each render that draws it
+oplatgpu.texture_set_external(&g, &textures, clip, frame_texture)     // before each render that draws it (frame_texture is the host's: it texture_inits it, as oplat asks of every texture)
 o3d.software_set_external(&sw, clip, frame_pixels, 1280, 720)         // the software renderer's: RGBA8 in memory
 // The frame's depth as distance into the host's RGBA16F image, after record in the same recorder
 depth_img := oplatgpu.depth_image_target(&g, 1920, 1080)

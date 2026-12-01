@@ -744,6 +744,7 @@ test_external_bound_after_prepare :: proc(t: ^testing.T) {
 	cpu := gpu.slab_cpu(g.device, slab)
 	mem.copy(raw_data(cpu), &px[0], len(px))
 	gpu.begin(&rec)
+	gpu.texture_init(&rec, tex)
 	gpu.copy_buffer_to_texture(&rec, gpu.slab_gpu(g.device, slab), tex, {width = TW, height = TH})
 	gpu.barrier(&rec, {.Copy}, {.Fragment})
 	gpu.wait(g.device, gpu.submit(&rec))
@@ -947,8 +948,8 @@ test_no_leak_after_100_renders :: proc(t: ^testing.T) {
 	}
 }
 
-// A smoke test: growing `g.upload_slab` back to back must wait on the previous
-// `g.upload_point` before restarting `g.upload_rec`. The first upload can finish
+// A smoke test: growing `g.upload_slab` back to back must wait on
+// `g.upload_rec`'s last point before restarting it. The first upload can finish
 // during prepare's CPU work, so this shows the wait only when validation catches
 // a restart of an upload still in flight.
 @(test)
@@ -984,14 +985,14 @@ test_upload_slab_grow_while_in_flight :: proc(t: ^testing.T) {
 	defer job_destroy(&g, &job)
 	scene.draws.material[0].color_map = ids[0]
 	testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, 160, 120, &tables[0]), o3d.Error.None)
-	pt0 := g.upload_point
+	pt0 := g.upload_rec.point
 	cap0 := g.upload_capacity
-	testing.expect(t, pt0 != 0, "expected upload_point after first texture upload")
+	testing.expect(t, pt0 != 0, "expected an upload point after the first texture upload")
 
 	scene.draws.material[0].color_map = ids[1]
 	testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, 160, 120, &tables[1]), o3d.Error.None)
 	testing.expect(t, g.upload_capacity > cap0, "expected upload_slab capacity to grow on 1024x1024 table")
-	testing.expect(t, gpu.done(g.device, pt0), "previous upload_point must be done after growing upload_slab")
+	testing.expect(t, gpu.done(g.device, pt0), "the previous upload must be done after growing upload_slab")
 
 	out := target(&g, 160, 120)
 	defer {
@@ -1840,6 +1841,7 @@ test_record_motion_blur :: proc(t: ^testing.T) {
 
 	stage_gpu := gpu.slab_gpu(g.device, stage_slab)
 	gpu.begin(&rec)
+	for tx in ([]gpu.Texture{color_tx, vel_tx, near_tx, out_tx}) do gpu.texture_init(&rec, tx)
 	gpu.copy_buffer_to_texture(&rec, stage_gpu + gpu.Gpu_Ptr(color_off), color_tx, {width = W, height = H})
 	gpu.copy_buffer_to_texture(&rec, stage_gpu + gpu.Gpu_Ptr(vel_off), vel_tx, {width = W, height = H})
 	gpu.copy_buffer_to_texture(&rec, stage_gpu + gpu.Gpu_Ptr(near_off), near_tx, {width = W, height = H})
@@ -2060,6 +2062,7 @@ test_motion_tables_resize_and_destroy_while_recorder_open :: proc(t: ^testing.T)
 
 	stage_gpu := gpu.slab_gpu(g.device, stage_slab)
 	gpu.begin(&rec1)
+	for tx in ([]gpu.Texture{color_tx, vel_tx, near_tx, out1, out2}) do gpu.texture_init(&rec1, tx)
 	gpu.copy_buffer_to_texture(&rec1, stage_gpu + gpu.Gpu_Ptr(color_off), color_tx, {width = W, height = H})
 	gpu.copy_buffer_to_texture(&rec1, stage_gpu + gpu.Gpu_Ptr(vel_off), vel_tx, {width = W, height = H})
 	gpu.copy_buffer_to_texture(&rec1, stage_gpu + gpu.Gpu_Ptr(near_off), near_tx, {width = W, height = H})
@@ -2322,6 +2325,7 @@ test_custom_materials_gpu :: proc(t: ^testing.T) {
 		if ext_gpu_tex != 0 do gpu.texture_destroy(g.device, ext_gpu_tex)
 	}
 	gpu.begin(&rec)
+	gpu.texture_init(&rec, ext_gpu_tex)
 	gpu.pass_begin(&rec, {colors = {{texture = ext_gpu_tex, load = .Clear, store = .Store, clear = {0.9, 0.2, 0.1, 1}}, {}, {}, {}}})
 	gpu.viewport(&rec, {0, 0, 1, 1})
 	gpu.scissor(&rec, {0, 0, 1, 1})
