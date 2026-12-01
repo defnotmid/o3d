@@ -19,12 +19,12 @@ import "core:strings"
 
 import "deps:oksl"
 
-// A texture's, an array texture's and a sampler's handle in the renderer's
-// tables: the push-block shaders' texture2D, texture2DArray and sampler.
+// A texture's, a storage image's and a sampler's handle in the renderer's
+// tables: the push-block shaders' texture2D, image2D and sampler.
 // oplat gpu/'s handles, or indices into the software renderer's table
 // (Software.texture_table) and oksl's OPLAT_SAMPLERS.
 Gpu_Texture :: distinct u32
-Gpu_Texture_Array :: distinct u32
+Gpu_Image :: distinct u32
 Gpu_Sampler :: distinct u32
 
 // oplat gpu/'s fixed samplers (oksl.OPLAT_SAMPLERS): filter | wrap u << 1 |
@@ -125,8 +125,6 @@ push_glsl_type :: proc(field: ^runtime.Type_Info) -> (name: string, count: int) 
 	switch field.id {
 	case Gpu_Texture:
 		return "texture2D", 0
-	case Gpu_Texture_Array:
-		return "texture2DArray", 0
 	case Gpu_Sampler:
 		return "sampler", 0
 	}
@@ -147,7 +145,7 @@ push_glsl_type :: proc(field: ^runtime.Type_Info) -> (name: string, count: int) 
 		return inner, v.count
 	case runtime.Type_Info_Array:
 		elem := runtime.type_info_base(v.elem)
-		handles := v.elem.id == Gpu_Texture || v.elem.id == Gpu_Texture_Array || v.elem.id == Gpu_Sampler
+		handles := v.elem.id == Gpu_Texture || v.elem.id == Gpu_Sampler
 		#partial switch e in elem.variant {
 		case runtime.Type_Info_Float:
 			assert(elem.size == 4 && v.count >= 2 && v.count <= 4)
@@ -180,8 +178,10 @@ vector_name :: proc(kind: string, n: int) -> string {
 @(private = "file")
 oksl_push_kind :: proc(field: ^runtime.Type_Info) -> oksl.Push_Field_Kind {
 	switch field.id {
-	case Gpu_Texture, Gpu_Texture_Array:
+	case Gpu_Texture:
 		return .Texture
+	case Gpu_Image:
+		return .Image
 	case Gpu_Sampler:
 		return .Sampler
 	case u64:

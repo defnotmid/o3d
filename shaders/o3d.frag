@@ -69,9 +69,9 @@ layout(location = 1) out vec4 o_run;
 #endif
 
 // Glass: the frame before it (linear light, premultiplied, mipmapped:
-// three.js's transmissionSamplerMap) in layer 0. A reflective draw: the
-// reflection's light in layer 0, its runs (mirror_run_of's: premultiplied
-// by the coverage, and the coverage) in layer 1's red and green.
+// three.js's transmissionSamplerMap). A reflective draw: the reflection's
+// light, and its runs (mirror_run_of's: premultiplied by the coverage, and
+// the coverage) in reflection_runs' red and green, both mipmapped.
 #ifdef GLASS
 #define FRAME_MAP frame[0].snapshot
 #else
@@ -369,10 +369,10 @@ vec4 frame_bicubic(vec2 uv, int level) {
 	vec2 h0 = -1.0 + w1 / g0;
 	vec2 h1 = 1.0 + w3 / g1;
 	float lod = float(level);
-	vec4 t00 = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3((i + vec2(h0.x, h0.y) - 0.5) / size, 0.0), lod);
-	vec4 t10 = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3((i + vec2(h1.x, h0.y) - 0.5) / size, 0.0), lod);
-	vec4 t01 = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3((i + vec2(h0.x, h1.y) - 0.5) / size, 0.0), lod);
-	vec4 t11 = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3((i + vec2(h1.x, h1.y) - 0.5) / size, 0.0), lod);
+	vec4 t00 = textureLod(FRAME_MAP, frame[0].frame_sampler, (i + vec2(h0.x, h0.y) - 0.5) / size, lod);
+	vec4 t10 = textureLod(FRAME_MAP, frame[0].frame_sampler, (i + vec2(h1.x, h0.y) - 0.5) / size, lod);
+	vec4 t01 = textureLod(FRAME_MAP, frame[0].frame_sampler, (i + vec2(h0.x, h1.y) - 0.5) / size, lod);
+	vec4 t11 = textureLod(FRAME_MAP, frame[0].frame_sampler, (i + vec2(h1.x, h1.y) - 0.5) / size, lod);
 	return g0.y * (g0.x * t00 + g1.x * t10) + g1.y * (g0.x * t01 + g1.x * t11);
 }
 
@@ -404,8 +404,8 @@ float reflection_lod(float roughness, float run, float d) {
 // scene.odin's reflected_run: how far the mirrored ray runs past the
 // fragment to what it meets.
 float reflected_run(vec2 uv, float far) {
-	vec4 near = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3(uv, 1.0), 0.0);
-	vec4 about = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3(uv, 1.0), far);
+	vec4 near = textureLod(frame[0].reflection_runs, frame[0].frame_sampler, uv, 0.0);
+	vec4 about = textureLod(frame[0].reflection_runs, frame[0].frame_sampler, uv, far);
 	float beyond = about.g > 0.0 ? about.r / about.g : REFLECTION_MISS;
 	return near.r + (1.0 - near.g) * beyond;
 }
@@ -821,11 +821,11 @@ vec4 surface(vec4 tint, vec4 smear) {
 	float d = length(v_world - frame[0].eye.xyz);
 #ifdef FLAG_CLEARCOAT
 	float run = reflected_run(ruv, reflection_lod(max(roughness, ly_cr), REFLECTION_MISS, d));
-	mirror_coat = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3(ruv, 0.0), reflection_lod(ly_cr, run, d));
+	mirror_coat = textureLod(FRAME_MAP, frame[0].frame_sampler, ruv, reflection_lod(ly_cr, run, d));
 #else
 	float run = reflected_run(ruv, reflection_lod(roughness, REFLECTION_MISS, d));
 #endif
-	mirror = textureLod(FRAME_MAP, frame[0].frame_sampler, vec3(ruv, 0.0), reflection_lod(roughness, run, d));
+	mirror = textureLod(FRAME_MAP, frame[0].frame_sampler, ruv, reflection_lod(roughness, run, d));
 #endif
 	c = shade(base, roughness, metalness, n, ao, emissive, ly_clearcoat, ly_cr, ly_sheen_r, ly_sheen, coat_n, ly_transmission, ly_thickness, behind, mirror, mirror_coat, ta);
 #endif

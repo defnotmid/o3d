@@ -117,12 +117,14 @@ Software :: struct {
 	// The scene mirrored in its reflector (`mirror_view`), drawn first in
 	// the same samples at its size, with each sample's run (o3d.frag's
 	// `mirror_run_of`) premultiplied by its coverage, and the coverage,
-	// blended as the light (`mirror_runs`): its light resolved into level 0's
-	// layer 0 of `reflection_texels`, its runs into layer 1 (red and green,
-	// alpha 1), both mipmapped as the GPU's (frame_map), for the draws that
-	// show it.
+	// blended as the light (`mirror_runs`): its light resolved into level 0
+	// of `reflection_texels`, its runs into level 0 of `runs_texels` (red and
+	// green, alpha 1), both mipmapped as the GPU's (frame_map), for the draws
+	// that show it.
 	reflection_texels: [dynamic][4]f16,
 	reflection_levels: Image_Levels,
+	runs_texels:       [dynamic][4]f16,
+	runs_levels:       Image_Levels,
 	mirror_runs:   [dynamic][2]f16,
 	// With depth of field or motion blur: the frame's light per pixel,
 	// resolved by the bands, and the gather's tables (depth_of_field.odin).
@@ -153,6 +155,7 @@ software_destroy :: proc(s: ^Software) {
 	delete(s.own)
 	delete(s.snapshot_texels)
 	delete(s.reflection_texels)
+	delete(s.runs_texels)
 	delete(s.mirror_runs)
 	delete(s.frame)
 	focus_tables_destroy(&s.focus)
@@ -520,7 +523,8 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 		// with the mirrored camera, front faces turned, what is behind the
 		// plane clipped, cleared to nothing (the environment shows there).
 		mirror_order(active, geos, shaders, s.materials[:], mv.view, proj, &s.order, &s.expanded)
-		reflection := frame_map(&s.reflection_texels, &s.reflection_levels, mv.width, mv.height, mv.levels, 2)
+		reflection := frame_map(&s.reflection_texels, &s.reflection_levels, mv.width, mv.height, mv.levels)
+		runs := frame_map(&s.runs_texels, &s.runs_levels, mv.width, mv.height, mv.levels)
 		n := mv.width * mv.height
 		table_grow_non_zero(&s.mirror_runs, mv.width * mv.height * SAMPLES)
 		mj := job
@@ -530,11 +534,12 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 		mj.bg_tex, mj.clear = 0, {}
 		mj.capture_into = s.reflection_texels[:n]
 		mj.runs = s.mirror_runs[:mv.width * mv.height * SAMPLES]
-		mj.capture_runs = s.reflection_texels[n:][:n]
+		mj.capture_runs = s.runs_texels[:n]
 		run_pass(s, active, geos, &mj, pool, draw_band, 0, len(s.order))
 		oksl.channel_build_levels(reflection)
-		job.reflection = reflection
+		oksl.channel_build_levels(runs)
 		texture_table_set(s, .Reflection, reflection)
+		texture_table_set(s, .Reflection_Runs, runs)
 	}
 	snapshot := draw_order(active, geos, shaders, view, proj, &s.order, &s.expanded)
 	job.view_proj, job.width, job.height, job.depth_only = proj * view, width, height, false
@@ -544,13 +549,12 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 	if snapshot < len(s.order) {
 		// The frame so far, its light resolved and mipmapped, for the
 		// transmissive draws after it.
-		frame := frame_map(&s.snapshot_texels, &s.snapshot_levels, width, height, oksl.channel_level_count(width, height), 1)
+		frame := frame_map(&s.snapshot_texels, &s.snapshot_levels, width, height, oksl.channel_level_count(width, height))
 		job.capture_into = s.snapshot_texels[:width * height]
 		run_pass(s, active, geos, &job, pool, draw_band, 0, snapshot)
 		job.capture_into = nil
 		// Mipmapped as the GPU's snapshot is (three.js's too).
 		oksl.channel_build_levels(frame)
-		job.snapshot = frame
 		texture_table_set(s, .Snapshot, frame)
 		job.keep = true
 	}
@@ -581,24 +585,23 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 }
 
 
-// A frame map (the snapshot, or the reflection's light and runs) as the
-// GPU's frame sampler reads it, linearly and clamped: `layers` of `width x
-// height` light, half floats, with `count` levels, laid out in `texels`
-// (level 0's layers, for the caller to fill, then oksl's layout of the
-// levels above, in `levels`, for channel_build_levels to fill as the GPU's
-// mipmap chain does).
+// A frame map (the snapshot, or the reflection's light or runs) as the
+// GPU's frame sampler reads it, linearly and clamped: `width x height`
+// light, half floats, with `count` levels, laid out in `texels` (level 0,
+// for the caller to fill, then oksl's layout of the levels above, in
+// `levels`, for channel_build_levels to fill as the GPU's mipmap chain
+// does).
 @(private = "file")
-frame_map :: proc(texels: ^[dynamic][4]f16, levels: ^Image_Levels, width, height, count, layers: int) -> oksl.Channel_Image {
-	n := width * height * layers
-	above := oksl.channel_levels_bytes(.Rgba16f, 4, width, height, count, layers) / size_of([4]f16)
+frame_map :: proc(texels: ^[dynamic][4]f16, levels: ^Image_Levels, width, height, count: int) -> oksl.Channel_Image {
+	n := width * height
+	above := oksl.channel_levels_bytes(.Rgba16f, 4, width, height, count, 1) / size_of([4]f16)
 	table_grow_non_zero(texels, n + above)
-	oksl.channel_levels_layout(levels[:count - 1], texels[n:][:above], .Rgba16f, 4, width, height, layers)
+	oksl.channel_levels_layout(levels[:count - 1], texels[n:][:above], .Rgba16f, 4, width, height, 1)
 	return {
 		format = .Rgba16f,
 		pixels = slice.to_bytes(texels[:n]),
 		width  = width,
 		height = height,
-		layers = layers,
 		filter = .Linear,
 		wrap   = {.Clamp, .Clamp},
 		levels = levels[:count - 1],
@@ -707,17 +710,12 @@ Frame_Job :: struct {
 	// (Software.mirror_runs), resolved into `capture_runs`.
 	runs:          [][2]f16,
 	capture_runs:  [][4]f16,
-	// The frame's snapshot for the transmissive draws (no pixels: none).
-	snapshot:      oksl.Channel_Image,
 	// The mirror's pass (`mirror_view`): front faces turn, transmissive
 	// draws see nothing behind them, what is behind `clip` is left out (a
 	// zero plane: nothing), and the frame's pixels are not written.
 	mirrored:      bool,
 	clip:          Vec4,
-	// The frame's reflection for the draws that show it (no pixels: none):
-	// its light (layer 0) and runs (layer 1). Whether the camera is
-	// orthographic.
-	reflection:    oksl.Channel_Image,
+	// Whether the camera is orthographic.
 	ortho:         bool,
 	// The pass's variant per draw (Software.program_ids or
 	// mirror_program_ids) and its frame block.

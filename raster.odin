@@ -696,7 +696,8 @@ TEXTURE_WHITE :: Gpu_Texture(1)
 TEXTURE_FIRST :: 2
 
 // The frame's own textures in the table: the shadow maps, the frame's
-// depth, the frame before its transmissive draws and the reflection.
+// depth, the frame before its transmissive draws and the reflection's light
+// and runs.
 @(private)
 Table_Frame :: enum u8 {
 	Shadow0,
@@ -706,6 +707,7 @@ Table_Frame :: enum u8 {
 	Depth,
 	Snapshot,
 	Reflection,
+	Reflection_Runs,
 }
 
 // The frame's texture table: each texture as oksl samples it (white where
@@ -770,8 +772,9 @@ frame_handles :: proc "contextless" (s: ^Software, out: ^Frame_Block, env: Shadi
 	}
 	out.scene_depth = table_frame(s, .Depth)
 	if !mirrored {
-		out.snapshot = Gpu_Texture_Array(table_frame(s, .Snapshot))
-		out.reflection = Gpu_Texture_Array(table_frame(s, .Reflection))
+		out.snapshot = table_frame(s, .Snapshot)
+		out.reflection = table_frame(s, .Reflection)
+		out.reflection_runs = table_frame(s, .Reflection_Runs)
 	}
 	out.map_sampler, out.env_sampler, out.nearest_sampler, out.frame_sampler = SAMPLER_MAP, SAMPLER_ENV, SAMPLER_NEAREST, SAMPLER_FRAME
 }

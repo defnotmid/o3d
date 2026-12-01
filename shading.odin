@@ -105,13 +105,15 @@ Frame_Block :: struct {
 	light_falloff: [MAX_LIGHTS][4]f32,
 	// The push-block form's, the renderer's to fill: the environment's
 	// maps, the shadow maps, the frame's depth (particles), the frame before
-	// glass and the reflection, and the samplers (SAMPLER_MAP and the rest).
+	// glass, the reflection's light and runs, and the samplers (SAMPLER_MAP
+	// and the rest).
 	env_radiance:    Gpu_Texture,
 	env_irradiance:  Gpu_Texture,
 	shadow_maps:     [MAX_SHADOWS]Gpu_Texture,
 	scene_depth:     Gpu_Texture,
-	snapshot:        Gpu_Texture_Array,
-	reflection:      Gpu_Texture_Array,
+	snapshot:        Gpu_Texture,
+	reflection:      Gpu_Texture,
+	reflection_runs: Gpu_Texture,
 	map_sampler:     Gpu_Sampler,
 	env_sampler:     Gpu_Sampler,
 	nearest_sampler: Gpu_Sampler,

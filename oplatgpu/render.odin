@@ -160,10 +160,13 @@ Job :: struct {
 	camera_block:     o3d.Frame_Block,
 	opened_view_proj: o3d.Mat4,
 
-	// Reflection + transmission snapshot textures with pre-created level views.
+	// The reflection's light and runs, and the transmission snapshot, each
+	// with a view per level (what writes it, and what the level above reads).
 	reflect:          bool,
 	reflection_tex:   gpu.Texture,
 	reflection_views: [o3d.MAX_MIPS]gpu.Texture,
+	runs_tex:         gpu.Texture,
+	runs_views:       [o3d.MAX_MIPS]gpu.Texture,
 	reflection_size:  [3]u32,
 
 	snapshot:        int,
@@ -526,11 +529,9 @@ record_into :: proc(g: ^GPU, job: ^Job, out: gpu.Texture, rec: ^gpu.Recorder, ex
 		mw, mh := job.reflection_size.x, job.reflection_size.y
 		r := job.mirror_range
 		light_pass(g, job, rec, mw, mh, {}, false, mirror_draws_slice(job, r), true, &bases)
-		gpu.barrier(rec, {.Color_Output}, {.Copy, .Fragment})
-		gpu.copy_texture_to_texture(rec, g.resolved, job.reflection_tex, {width = mw, height = mh}, {layer = 0, width = mw, height = mh})
-		fullscreen_draw(rec, g.runs_copy_pipe, {texture = job.reflection_tex, level = 0, layer = 1, load = .Dont_Care, store = .Store}, mw, mh, &Runs_Push{src = o3d.Gpu_Texture(g.runs_resolved)})
-		generate_array_mips(g, rec, job.reflection_tex, job.reflection_views[:], job.reflection_size.z, 2, mw, mh)
-		gpu.barrier(rec, {.Color_Output, .Depth_Output, .Copy}, {.Color_Output, .Depth_Output, .Fragment})
+		gpu.barrier(rec, {.Color_Output}, {.Compute, .Copy})
+		frame_chain(g, rec, {g.resolved, g.runs_resolved}, {job.reflection_tex, 0}, {job.reflection_views, job.runs_views}, job.reflection_size.z, mw, mh)
+		gpu.barrier(rec, {.Color_Output, .Depth_Output, .Compute, .Copy}, {.Color_Output, .Depth_Output, .Fragment})
 	}
 
 	mr := job.main_range
@@ -538,10 +539,9 @@ record_into :: proc(g: ^GPU, job: ^Job, out: gpu.Texture, rec: ^gpu.Recorder, ex
 	if job.snapshot < len(job.order) {
 		n := job.snapshot_draws
 		light_pass(g, job, rec, width, height, job.clear, job.background != 0, main_slice[:n], false, &bases, store = true)
-		gpu.barrier(rec, {.Color_Output}, {.Copy})
-		gpu.copy_texture_to_texture(rec, g.resolved, job.snapshot_tex, {width = width, height = height}, {width = width, height = height})
-		generate_array_mips(g, rec, job.snapshot_tex, job.snapshot_views[:], job.snapshot_levels, 1, width, height)
-		gpu.barrier(rec, {.Color_Output, .Depth_Output, .Copy}, {.Color_Output, .Depth_Output, .Fragment})
+		gpu.barrier(rec, {.Color_Output}, {.Compute, .Copy})
+		frame_chain(g, rec, {g.resolved}, {job.snapshot_tex}, {job.snapshot_views}, job.snapshot_levels, width, height)
+		gpu.barrier(rec, {.Color_Output, .Depth_Output, .Compute, .Copy}, {.Color_Output, .Depth_Output, .Fragment})
 		light_pass(g, job, rec, width, height, job.clear, false, main_slice[n:], false, &bases, load = true)
 	} else {
 		light_pass(g, job, rec, width, height, job.clear, job.background != 0, main_slice, false, &bases)
@@ -1417,14 +1417,16 @@ fill_frame_handles :: proc "contextless" (g: ^GPU, job: ^Job, out: ^o3d.Frame_Bl
 	}
 	out.scene_depth = o3d.Gpu_Texture(job.depth_map) if job.depth else 0
 	if !mirrored && job.snapshot < len(job.order) {
-		out.snapshot = o3d.Gpu_Texture_Array(job.snapshot_tex)
+		out.snapshot = o3d.Gpu_Texture(job.snapshot_tex)
 	} else {
-		out.snapshot = o3d.Gpu_Texture_Array(g.dummy_array)
+		out.snapshot = o3d.Gpu_Texture(g.dummy_frame)
 	}
 	if !mirrored && job.reflect {
-		out.reflection = o3d.Gpu_Texture_Array(job.reflection_tex)
+		out.reflection = o3d.Gpu_Texture(job.reflection_tex)
+		out.reflection_runs = o3d.Gpu_Texture(job.runs_tex)
 	} else {
-		out.reflection = o3d.Gpu_Texture_Array(g.dummy_array)
+		out.reflection = o3d.Gpu_Texture(g.dummy_frame)
+		out.reflection_runs = o3d.Gpu_Texture(g.dummy_frame)
 	}
 	out.map_sampler = o3d.SAMPLER_MAP
 	out.env_sampler = o3d.SAMPLER_ENV
@@ -1443,22 +1445,38 @@ fullscreen_draw :: proc(rec: ^gpu.Recorder, pipe: gpu.Graphics_Pipeline, color: 
 	gpu.pass_end(rec)
 }
 
+// Frame maps' chains, one per source in `srcs` (`w x h`), built in one
+// compute encoder: level 0 of each copied from its source, into
+// `copy_into[i]` (the map itself) where the source has its format, else
+// converted in compute (the runs); then each level up, `levels` deep, a
+// linear tap at its texels' centres in the level below, each written and
+// read through its level's view in `views`.
 @(private = "file")
-generate_array_mips :: proc(g: ^GPU, rec: ^gpu.Recorder, tex: gpu.Texture, views: []gpu.Texture, levels, layers, w, h: u32) {
+frame_chain :: proc(g: ^GPU, rec: ^gpu.Recorder, srcs, copy_into: []gpu.Texture, views: [][o3d.MAX_MIPS]gpu.Texture, levels, w, h: u32) {
+	gx, gy := groups(w, h)
+	for src, i in srcs {
+		if copy_into[i] != 0 {
+			gpu.copy_texture_to_texture(rec, src, copy_into[i], {width = w, height = h}, {width = w, height = h})
+		} else {
+			gpu.dispatch(rec, g.frame_copy_pipe, &Frame_Copy_Push{src = o3d.Gpu_Texture(src), dst = o3d.Gpu_Image(views[i][0]), w = w, h = h}, gx, gy)
+		}
+	}
 	mw, mh := w, h
 	for l in u32(1) ..< levels {
-		gpu.barrier(rec, {.Copy, .Color_Output} if l == 1 else {.Color_Output}, {.Fragment})
+		gpu.barrier(rec, {.Compute, .Copy} if l == 1 else {.Compute}, {.Compute})
 		mw, mh = max(mw >> 1, 1), max(mh >> 1, 1)
-		inv_w, inv_h := 1.0 / f32(mw), 1.0 / f32(mh)
-		for layer in u32(0) ..< layers {
+		gx, gy = groups(mw, mh)
+		for _, i in srcs {
 			push := Mip_Push {
-				src   = o3d.Gpu_Texture_Array(views[l - 1]),
+				src   = o3d.Gpu_Texture(views[i][l - 1]),
 				smp   = o3d.SAMPLER_FRAME,
-				inv_w = inv_w,
-				inv_h = inv_h,
-				layer = f32(layer),
+				dst   = o3d.Gpu_Image(views[i][l]),
+				inv_w = 1.0 / f32(mw),
+				inv_h = 1.0 / f32(mh),
+				w     = mw,
+				h     = mh,
 			}
-			fullscreen_draw(rec, g.mip_array_pipe, {texture = tex, level = l, layer = layer, load = .Dont_Care, store = .Store}, mw, mh, &push)
+			gpu.dispatch(rec, g.mip_pipe, &push, gx, gy)
 		}
 	}
 }
@@ -1694,25 +1712,36 @@ ensure_snapshot :: proc(g: ^GPU, job: ^Job, w, h: u32) -> bool {
 	}
 	release_snapshot(g, job)
 	levels := min(gpu.level_count(w, h), o3d.MAX_MIPS)
-	tex, err := gpu.texture_create(g.device, {width = w, height = h, format = LIGHT_FORMAT, usage = {.Color_Target, .Sampled}, levels = levels, layers = 1})
-	if err != .None {
+	tex, views, ok := frame_texture(g, w, h, levels)
+	if !ok {
 		return false
-	}
-	views: [o3d.MAX_MIPS]gpu.Texture
-	for l := u32(0); l + 1 < levels; l += 1 {
-		v, verr := gpu.texture_view(g.device, tex, l)
-		if verr != .None {
-			for k := u32(0); k < l; k += 1 {
-				gpu.texture_destroy(g.device, views[k])
-			}
-			gpu.texture_destroy(g.device, tex)
-			return false
-		}
-		views[l] = v
 	}
 	job.snapshot_views = views
 	job.snapshot_tex, job.snapshot_levels, job.snapshot_size = tex, levels, {w, h}
 	return true
+}
+
+// A mipmapped light texture, `levels` deep, built in compute
+// (frame_chain), with a view per level: what writes that level and what
+// the level above reads.
+@(private = "file")
+frame_texture :: proc(g: ^GPU, w, h, levels: u32) -> (tex: gpu.Texture, views: [o3d.MAX_MIPS]gpu.Texture, ok: bool) {
+	err: gpu.Error
+	tex, err = gpu.texture_create(g.device, {width = w, height = h, format = LIGHT_FORMAT, usage = {.Sampled, .Storage}, levels = levels})
+	if err != .None {
+		return
+	}
+	for l := u32(0); l < levels; l += 1 {
+		views[l], err = gpu.texture_view(g.device, tex, l)
+		if err != .None {
+			for k := u32(0); k < l; k += 1 {
+				gpu.texture_destroy(g.device, views[k])
+			}
+			gpu.texture_destroy(g.device, tex)
+			return 0, {}, false
+		}
+	}
+	return tex, views, true
 }
 
 @(private = "file")
@@ -1728,24 +1757,18 @@ ensure_reflection :: proc(g: ^GPU, job: ^Job, w, h, levels: u32) -> bool {
 		return true
 	}
 	release_reflection(g, job)
-	tex, terr := gpu.texture_create(g.device, {width = w, height = h, format = LIGHT_FORMAT, usage = {.Color_Target, .Sampled}, levels = levels, layers = 2})
-	if terr != .None {
+	tex, views, ok := frame_texture(g, w, h, levels)
+	if !ok {
 		return false
 	}
-	views: [o3d.MAX_MIPS]gpu.Texture
-	for l := u32(0); l + 1 < levels; l += 1 {
-		v, verr := gpu.texture_view(g.device, tex, l)
-		if verr != .None {
-			for k := u32(0); k < l; k += 1 {
-				gpu.texture_destroy(g.device, views[k])
-			}
-			gpu.texture_destroy(g.device, tex)
-			return false
-		}
-		views[l] = v
+	runs, runs_views, runs_ok := frame_texture(g, w, h, levels)
+	if !runs_ok {
+		for v in views do if v != 0 do gpu.texture_destroy(g.device, v)
+		gpu.texture_destroy(g.device, tex)
+		return false
 	}
-	job.reflection_views = views
-	job.reflection_tex = tex
+	job.reflection_tex, job.reflection_views = tex, views
+	job.runs_tex, job.runs_views = runs, runs_views
 	job.reflection_size = {w, h, levels}
 	return true
 }
@@ -1753,8 +1776,9 @@ ensure_reflection :: proc(g: ^GPU, job: ^Job, w, h, levels: u32) -> bool {
 @(private = "file")
 release_reflection :: proc(g: ^GPU, job: ^Job) {
 	retire_texture(g, job.reflection_tex, &job.use, job.reflection_views[:])
-	job.reflection_views = {}
-	job.reflection_tex, job.reflection_size = 0, {}
+	retire_texture(g, job.runs_tex, &job.use, job.runs_views[:])
+	job.reflection_views, job.runs_views = {}, {}
+	job.reflection_tex, job.runs_tex, job.reflection_size = 0, 0, {}
 }
 
 @(private)

@@ -932,7 +932,12 @@ needs), where its shapes would draw garbage.
   are compiled eagerly by `shader(&shaders, desc)` into 4 or 8 variants; a
   shader that fails keeps its mapped errors (`Shader_Error`, pointing back
   to the user's section and line) and its draws are left out by both
-  renderers; `shader_find` looks one up without making it.
+  renderers; `shader_find` looks one up without making it. `oplatgpu`
+  builds the mipmaps of the frame before glass and of the reflection (its
+  light and its runs, two textures) with two GLSL ES 3.1 compute shaders in
+  one compute encoder each: level 0 copied (the runs converted), then each
+  level a linear tap at its texels' centres in the level below, written
+  through that level's storage view, as the software renderer's levels are.
 - **Software shading:** a chunk runs its draw's vertex stage (its
   variant's or its custom shader's) once over the vertices it uses, and a
   triangle's corners keep the outputs its fragment stage reads (oksl's

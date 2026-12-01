@@ -27,53 +27,70 @@ SAMPLES :: u32(4)
 
 SHADER_FORMAT :: o3d.Shader_Format.MSL when ODIN_OS == .Darwin else o3d.Shader_Format.SPIRV
 
+// The frame maps' chains (the snapshot, the reflection's light and runs),
+// in compute (render.odin's frame_chain): FRAME_COPY_COMP converts the
+// reflection's runs (RG16_Float) into level 0 of their map (the light's
+// and the snapshot's level 0 are copied: their format is the map's), then
+// MIP_COMP makes each level up a linear tap at its texels' centres in the
+// level below, written through each level's view.
 @(private = "file")
-MIP_FULLSCREEN_VERT :: #load("../shaders/fullscreen.vert", string)
-
-@(private = "file")
-MIP_ARRAY_PRELUDE :: `precision highp float;
-push Mip_Array {
-	texture2DArray src;
-	sampler        smp;
-	float          inv_w;
-	float          inv_h;
-	float          layer;
-} p;
-`
-
-@(private = "file")
-MIP_ARRAY_FRAG :: `layout(location = 0) out vec4 o_color;
-void main() {
-	o_color = textureLod(p.src, p.smp, vec3(gl_FragCoord.x * p.inv_w, gl_FragCoord.y * p.inv_h, p.layer), 0.0);
-}
-`
-
-@(private = "file")
-RUNS_COPY_PRELUDE :: `precision highp float;
-push Runs_Copy {
+FRAME_COPY_COMP :: `layout(local_size_x = 8, local_size_y = 8) in;
+push Frame_Copy {
 	texture2D src;
+	layout(rgba16f) writeonly image2D dst;
+	uint      w;
+	uint      h;
 } p;
+void main() {
+	uvec2 id = gl_GlobalInvocationID.xy;
+	if (id.x >= p.w || id.y >= p.h) {
+		return;
+	}
+	imageStore(p.dst, ivec2(id), texelFetch(p.src, ivec2(id), 0));
+}
 `
 
 @(private = "file")
-RUNS_COPY_FRAG :: `layout(location = 0) out vec4 o_color;
+MIP_COMP :: `layout(local_size_x = 8, local_size_y = 8) in;
+push Mip {
+	texture2D src;
+	sampler   smp;
+	layout(rgba16f) writeonly image2D dst;
+	float     inv_w;
+	float     inv_h;
+	uint      w;
+	uint      h;
+} p;
 void main() {
-	o_color = texelFetch(p.src, ivec2(gl_FragCoord.xy), 0);
+	uvec2 id = gl_GlobalInvocationID.xy;
+	if (id.x >= p.w || id.y >= p.h) {
+		return;
+	}
+	vec2 uv = (vec2(id) + 0.5) * vec2(p.inv_w, p.inv_h);
+	imageStore(p.dst, ivec2(id), textureLod(p.src, p.smp, uv, 0.0));
 }
 `
+
+@(private)
+Frame_Copy_Push :: struct {
+	src:  o3d.Gpu_Texture,
+	dst:  o3d.Gpu_Image,
+	w, h: u32,
+}
 
 @(private)
 Mip_Push :: struct {
-	src:   o3d.Gpu_Texture_Array,
-	smp:   o3d.Gpu_Sampler,
-	inv_w: f32,
-	inv_h: f32,
-	layer: f32,
+	src:          o3d.Gpu_Texture,
+	smp:          o3d.Gpu_Sampler,
+	dst:          o3d.Gpu_Image,
+	inv_w, inv_h: f32,
+	w, h:         u32,
 }
 
+// A compute dispatch's 8 x 8 groups over `w x h`.
 @(private)
-Runs_Push :: struct {
-	src: o3d.Gpu_Texture,
+groups :: #force_inline proc "contextless" (w, h: u32) -> (x, y: u32) {
+	return (w + 7) / 8, (h + 7) / 8
 }
 
 // Which attachment layout a pipeline draws into: main light, mirror (with or
@@ -201,12 +218,12 @@ GPU :: struct {
 	depth_pipeline:    gpu.Graphics_Pipeline,
 	velocity_far_pipe: gpu.Graphics_Pipeline,
 	post_pipelines:    [o3d.Pass]gpu.Graphics_Pipeline,
-	mip_array_pipe:    gpu.Graphics_Pipeline,
-	runs_copy_pipe:    gpu.Graphics_Pipeline,
+	frame_copy_pipe:   gpu.Compute_Pipeline,
+	mip_pipe:          gpu.Compute_Pipeline,
 
-	// Fallback textures: zeroed 1x1x2 array (absent snapshot or reflection) and
-	// 1x1 opaque white 2D texture (unbound material map / env / background slots).
-	dummy_array: gpu.Texture,
+	// Fallback textures: zeroed 1x1 light (absent snapshot or reflection) and
+	// 1x1 opaque white (unbound material map / env / background slots).
+	dummy_frame: gpu.Texture,
 	dummy_white: gpu.Texture,
 
 	// Mirror of Geometries' static arrays, Textures' images/externals, and Shaders.
@@ -306,12 +323,11 @@ init :: proc(g: ^GPU, device: ^gpu.Device = nil, debug := false) -> (err: o3d.Er
 	}
 
 	terr, werr: gpu.Error
-	g.dummy_array, terr = gpu.texture_create(g.device, {
+	g.dummy_frame, terr = gpu.texture_create(g.device, {
 		width  = 1,
 		height = 1,
 		format = LIGHT_FORMAT,
 		usage  = {.Sampled, .Color_Target},
-		layers = 2,
 		levels = 1,
 	})
 	g.dummy_white, werr = gpu.texture_create(g.device, {
@@ -325,12 +341,10 @@ init :: proc(g: ^GPU, device: ^gpu.Device = nil, debug := false) -> (err: o3d.Er
 		return .Out_Of_Memory
 	}
 	gpu.begin(&g.upload_rec)
-	for layer in u32(0) ..< 2 {
-		gpu.pass_begin(&g.upload_rec, {colors = {{texture = g.dummy_array, layer = layer, load = .Clear, store = .Store}, {}, {}, {}}})
-		gpu.viewport(&g.upload_rec, {0, 0, 1, 1})
-		gpu.scissor(&g.upload_rec, {0, 0, 1, 1})
-		gpu.pass_end(&g.upload_rec)
-	}
+	gpu.pass_begin(&g.upload_rec, {colors = {{texture = g.dummy_frame, load = .Clear, store = .Store}, {}, {}, {}}})
+	gpu.viewport(&g.upload_rec, {0, 0, 1, 1})
+	gpu.scissor(&g.upload_rec, {0, 0, 1, 1})
+	gpu.pass_end(&g.upload_rec)
 	gpu.pass_begin(&g.upload_rec, {colors = {{texture = g.dummy_white, load = .Clear, store = .Store, clear = {1, 1, 1, 1}}, {}, {}, {}}})
 	gpu.viewport(&g.upload_rec, {0, 0, 1, 1})
 	gpu.scissor(&g.upload_rec, {0, 0, 1, 1})
@@ -396,12 +410,17 @@ destroy :: proc(g: ^GPU) {
 				gpu.pipeline_destroy(g.device, p)
 			}
 		}
-		for p in ([]gpu.Graphics_Pipeline{g.bg_pipeline, g.depth_pipeline, g.velocity_far_pipe, g.mip_array_pipe, g.runs_copy_pipe}) {
+		for p in ([]gpu.Graphics_Pipeline{g.bg_pipeline, g.depth_pipeline, g.velocity_far_pipe}) {
 			if p != 0 {
 				gpu.pipeline_destroy(g.device, p)
 			}
 		}
-		for t in ([]gpu.Texture{g.dummy_array, g.dummy_white}) {
+		for p in ([]gpu.Compute_Pipeline{g.frame_copy_pipe, g.mip_pipe}) {
+			if p != 0 {
+				gpu.compute_pipeline_destroy(g.device, p)
+			}
+		}
+		for t in ([]gpu.Texture{g.dummy_frame, g.dummy_white}) {
 			if t != 0 {
 				gpu.texture_destroy(g.device, t)
 			}
@@ -716,44 +735,28 @@ create_helper_pipelines :: proc(g: ^GPU) -> bool {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	opts := o3d.shader_options({SHADER_FORMAT}, {layout = .Oplat})
 
-	compile_pair :: proc(prelude, frag_src: string, push: typeid, opts: oksl.Options) -> (pl: ^oksl.Pipeline, ok: bool) {
-		errs: []oksl.Error
-		pl, errs, ok = oksl.compile_pipeline({vertex = MIP_FULLSCREEN_VERT, fragment = frag_src, vertex_prelude = prelude, fragment_prelude = prelude}, opts)
+	opts.stage = .Compute
+
+	compute :: proc(g: ^GPU, src: string, push: typeid, opts: oksl.Options) -> gpu.Compute_Pipeline {
+		m, errs, ok := oksl.compile_glsl(src, opts)
+		defer oksl.destroy(m)
 		if !ok {
 			fmt.eprintln(oksl.format_errors(errs, context.temp_allocator))
-			oksl.destroy_pipeline(pl)
-			return nil, false
+			return 0
 		}
 		bad := strings.builder_make(context.temp_allocator)
-		o3d.push_check(pl.vertex, push, nil, &bad)
-		o3d.push_check(pl.fragment, push, nil, &bad)
+		o3d.push_check(m, push, nil, &bad)
 		if strings.builder_len(bad) > 0 {
 			fmt.eprintln(strings.to_string(bad))
-			oksl.destroy_pipeline(pl)
-			return nil, false
+			return 0
 		}
-		return pl, true
+		p, err := gpu.compute_pipeline_create(g.device, {shader = module_shader(m), group_size = m.threadcount})
+		return p if err == .None else 0
 	}
 
-	mip_pl, mip_ok := compile_pair(MIP_ARRAY_PRELUDE, MIP_ARRAY_FRAG, Mip_Push, opts)
-	if !mip_ok {
-		return false
-	}
-	defer oksl.destroy_pipeline(mip_pl)
-	mip_sh := [2]gpu.Shader{module_shader(mip_pl.vertex), module_shader(mip_pl.fragment)}
-	g.mip_array_pipe = make_fullscreen_pipe(g.device, mip_sh, {LIGHT_FORMAT})
-	if g.mip_array_pipe == 0 {
-		return false
-	}
-
-	runs_pl, runs_ok := compile_pair(RUNS_COPY_PRELUDE, RUNS_COPY_FRAG, Runs_Push, opts)
-	if !runs_ok {
-		return false
-	}
-	defer oksl.destroy_pipeline(runs_pl)
-	runs_sh := [2]gpu.Shader{module_shader(runs_pl.vertex), module_shader(runs_pl.fragment)}
-	g.runs_copy_pipe = make_fullscreen_pipe(g.device, runs_sh, {LIGHT_FORMAT})
-	return g.runs_copy_pipe != 0
+	g.frame_copy_pipe = compute(g, FRAME_COPY_COMP, Frame_Copy_Push, opts)
+	g.mip_pipe = compute(g, MIP_COMP, Mip_Push, opts)
+	return g.frame_copy_pipe != 0 && g.mip_pipe != 0
 }
 
 @(private = "file")
