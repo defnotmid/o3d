@@ -1,5 +1,5 @@
 // o3d's depth passes for its own draws in the push-block form (oksl GLSL,
-// Layout.Oplat, shading_push.odin): a shadow map's (ENTRY 6: the nearest caster's
+// shading_push.odin): a shadow map's (ENTRY 6: the nearest caster's
 // depth) and the frame's with motion blur (ENTRY 7: its depth, each pixel's
 // velocity, its place now less where it was at the shutter's opening, in
 // pixels, and its nearness, -ln of its distance), each as both renderers

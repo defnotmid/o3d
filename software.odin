@@ -829,7 +829,7 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 			continue
 		}
 		opts := oksl.Run_Options{first_vertex = int(lo), instance = k, spans = run.spans[:]}
-		oksl.run_vertex(program, mem.ptr_to_bytes(&run.push), nil, count, w.positions[:], w.values[:], &w.vm, opts)
+		oksl.run_vertex(program, mem.ptr_to_bytes(&run.push), count, w.positions[:], w.values[:], &w.vm, opts)
 		values := raw_data(w.values) // nil with no floats (the shadow map): never read
 		for t := 0; t + 2 < len(indices); t += 3 {
 			v := [3]int{int(indices[t] - lo), int(indices[t + 1] - lo), int(indices[t + 2] - lo)}

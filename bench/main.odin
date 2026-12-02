@@ -272,7 +272,7 @@ struct Draw_Block {
 add_sparse_shader :: proc(shaders: ^o3d.Shaders, vert_src, frag_src: string, params_size: int) -> o3d.Shader_Id {
 	p, errs, ok := oksl.compile_pipeline(
 		{vertex = vert_src, fragment = frag_src, vertex_prelude = SPARSE_PRELUDE, fragment_prelude = SPARSE_PRELUDE},
-		o3d.shader_options({}, {layout = .Oplat}),
+		o3d.shader_options({}),
 	)
 	if !ok {
 		fmt.eprintfln("sparse compile error: %s", oksl.format_errors(errs, context.temp_allocator))

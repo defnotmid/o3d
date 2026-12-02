@@ -1,5 +1,5 @@
 // o3d's fragment stage for its own draws in the push-block form (oksl GLSL,
-// Layout.Oplat, shading_push.odin): three.js's MeshStandardMaterial and
+// shading_push.odin): three.js's MeshStandardMaterial and
 // MeshPhysicalMaterial lit by the frame's lights, shadows and environment,
 // fogged, as light premultiplied by its coverage. The frame is tone mapped
 // and encoded after, a pixel at a time.

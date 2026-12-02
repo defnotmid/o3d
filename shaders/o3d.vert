@@ -1,5 +1,5 @@
 // o3d's vertex stage for its own draws in the push-block form (oksl GLSL,
-// Layout.Oplat, shading_push.odin): a mesh's vertex morphed by its active
+// shading_push.odin): a mesh's vertex morphed by its active
 // targets (GEOMETRY 0), a skinned one's also through its joints (1), or an
 // exact shape's or particle's quad corner, which passes its quad on (2); for
 // the colour pass (PASS 0), a shadow map's (1), or the frame's depth with

@@ -655,7 +655,7 @@ needs), where its shapes would draw garbage.
 - **Shader contract:** the shaders' blocks are Odin structs
   (`Draw_Block`, `Material_Block`, `Frame_Block`, `Post_Block` and the
   passes'). Every shader uses the push-block form (`shaders/`,
-  `shading_push.odin`, `Layout.Oplat`): GLSL structs are declared from
+  `shading_push.odin`): GLSL structs are declared from
   the Odin definitions and read through push-block addresses (`Push`,
   `Pass_Push`), with textures' and samplers' handles in the blocks; every
   compile checks oksl's layout of each against Odin's via `push_check`.
@@ -921,8 +921,8 @@ needs), where its shapes would draw garbage.
   coverage by area blends, so it is drawn with the blended draws. Shapes are flat in their
   XY plane (the quad grows along x and y); a custom material draws the bare
   quad.
-- **Shaders:** all are GLSL ES 3.0 compiled at load by oksl (`Layout.Oplat`,
-  push-block form), which is plain Odin in the binary (no external
+- **Shaders:** all are GLSL ES 3.0 compiled at load by oksl (push-block
+  form), which is plain Odin in the binary (no external
   toolchain), to the GPU device's format (SPIR-V for Vulkan, MSL for Metal;
   `Shader_Formats`) and to programs its CPU JIT /
   interpreter runs. Built-in variants (`shaders/o3d.vert`,
@@ -941,19 +941,19 @@ needs), where its shapes would draw garbage.
 - **Software shading:** a chunk runs its draw's vertex stage (its
   variant's or its custom shader's) once over the vertices it uses, and a
   triangle's corners keep the outputs its fragment stage reads (oksl's
-  reflection lists them; `Corner_Floats`), divided by w except flat ones. A
-  band shades a run of one draw's triangles as 2x2 quads (helper lanes for
-  derivatives) in one oksl call, then writes them through coverage, depth
-  and blending in triangle order; samplers read the draw's maps at the
-  level oksl picks from the quad's derivatives; the shadow maps, the
-  frame's depth and the post passes' images are flat float images bound to
-  their channels (oksl's `channel_images`), which oksl reads itself. The
-  background, far plane and post passes run their programs over the frame
-  in bands of rows (`post.odin`); a pass whose light goes straight into
-  the renderer's own tables (the background, the far plane's velocity and
-  nearness, the output's pixels) writes 8 rows at a time into its thread's
-  own small buffer (oksl's `region_targets`), so no frame-sized copy of it
-  is kept.
+  reflection lists them; `Corner_Floats`), divided by w except flat ones.
+  A band shades a run of one draw's triangles as 2x2 quads (helper lanes
+  for derivatives) in one oksl call, then writes them through coverage,
+  depth and blending in triangle order; samplers read the draw's maps at
+  the level oksl picks from the quad's derivatives; the shadow maps, the
+  frame's depth and the post passes' images are flat float images in the
+  texture table the blocks' handles index (oksl's `Run_Options.textures`),
+  which oksl reads itself. The background, far plane and post passes run
+  their programs over the frame in bands of rows (`post.odin`); a pass
+  whose light goes straight into the renderer's own tables (the
+  background, the far plane's velocity and nearness, the output's pixels)
+  writes 8 rows at a time into its thread's own small buffer (oksl's
+  `region_targets`), so no frame-sized copy of it is kept.
 - Errors are values (`Error`); no threads of its own: the software
   renderer runs its phases on the caller's `thread.Pool`.
 

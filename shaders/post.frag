@@ -1,5 +1,5 @@
 // The frame's passes after its light in the push-block form (oksl GLSL,
-// Layout.Oplat, shading_push.odin's post passes; the prelude defines one
+// shading_push.odin's post passes; the prelude defines one
 // PASS_<NAME>, o3d's FOCUS_TILE and Tone_Mapping's values as TONE_<MODE>,
 // Post_Block and the push block), both renderers' fullscreen passes: its
 // output (its light, premultiplied, tone mapped and sRGB-encoded once a

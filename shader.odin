@@ -1,7 +1,7 @@
 package o3d
 
 // Custom materials: a single GLSL ES 3.0 authoring model (`Shader_Desc`)
-// compiled eagerly via oksl (`Layout.Oplat`) into 4 or 8 push-block pipeline
+// compiled eagerly via oksl into 4 or 8 push-block pipeline
 // variants (`Main`, `Mirror`, plus `Shadow` and `Velocity` when `position` is
 // given) for both `oplatgpu` and the CPU software renderer.
 //
@@ -768,7 +768,7 @@ void main() {
 	cerrs: []oksl.Error
 	p, cerrs, ok = oksl.compile_pipeline(
 		{vertex = strings.to_string(vs), fragment = strings.to_string(fs), vertex_prelude = strings.to_string(vp), fragment_prelude = strings.to_string(fp)},
-		shader_options(formats, {layout = .Oplat}),
+		shader_options(formats),
 	)
 	if !ok {
 		out := make([dynamic]Shader_Error, context.temp_allocator)

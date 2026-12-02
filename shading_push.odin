@@ -1,6 +1,6 @@
 package o3d
 
-// o3d's own shading in oplat gpu/'s push-block form (oksl's Layout.Oplat):
+// o3d's own shading in oplat gpu/'s push-block form:
 // shaders/, which the software renderer runs on the CPU and oplatgpu
 // compiles to SPIR-V and MSL for Vulkan 1.3 and Metal 3. A draw's push block
 // holds only the GPU addresses of what it reads (Push): its geometry's vertices
@@ -256,7 +256,7 @@ program_compile :: proc(key: Program_Key, formats: Shader_Formats) -> (x: Progra
 	x.key = key
 	vp, fp := vertex_prelude(key), fragment_prelude(key)
 	fragment := DEPTH_GLSL if key.entry == .Shadow || key.entry == .Velocity else FRAGMENT_GLSL
-	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
+	p, errors, ok := oksl.compile_pipeline({vertex = VERTEX_GLSL, fragment = fragment, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats))
 	if !ok {
 		x.errors = strings.clone(oksl.format_errors(errors, context.temp_allocator))
 		oksl.destroy_pipeline(p)
@@ -322,7 +322,7 @@ pass_compile :: proc(pass: Pass, constants: string, formats: Shader_Formats) -> 
 	}
 	vp := strings.concatenate({O3D_COMMON, strings.to_string(decls)}, context.temp_allocator)
 	fp := strings.concatenate({constants, strings.to_string(decls)}, context.temp_allocator)
-	p, errs, ok := oksl.compile_pipeline({vertex = FULLSCREEN_GLSL, fragment = source, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats, {layout = .Oplat}))
+	p, errs, ok := oksl.compile_pipeline({vertex = FULLSCREEN_GLSL, fragment = source, vertex_prelude = vp, fragment_prelude = fp}, shader_options(formats))
 	bad := strings.builder_make(context.temp_allocator)
 	if ok {
 		push_check(p.vertex, push_type, types, &bad)

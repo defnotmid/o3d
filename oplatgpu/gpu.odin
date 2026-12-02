@@ -746,7 +746,7 @@ module_shader :: proc(m: ^oksl.Module) -> (s: gpu.Shader) {
 @(private = "file")
 create_helper_pipelines :: proc(g: ^GPU) -> bool {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	opts := o3d.shader_options({SHADER_FORMAT}, {layout = .Oplat})
+	opts := o3d.shader_options({SHADER_FORMAT})
 
 	opts.stage = .Compute
 

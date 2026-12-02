@@ -1,5 +1,5 @@
 // o3d's fullscreen passes' vertex stage in the push-block form (oksl GLSL,
-// Layout.Oplat, shading_push.odin): a
+// shading_push.odin): a
 // triangle over the whole target from 3 vertices, no buffer. The fragment
 // stages work from gl_FragCoord.
 void main() {

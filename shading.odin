@@ -1,7 +1,7 @@
 package o3d
 
 // o3d's own shading: shaders/o3d.vert, o3d.frag, o3d_depth.frag and the
-// fullscreen passes, oksl GLSL (Layout.Oplat) compiled at load into push-block
+// fullscreen passes, oksl GLSL compiled at load into push-block
 // programs for both oplatgpu and the CPU software renderer.
 //
 // A variant's shape is fixed when it compiles: its entry (what the draw is
