@@ -1634,7 +1634,8 @@ test_alpha_map_blends :: proc(t: ^testing.T) {
 test_hdr_textures :: proc(t: ^testing.T) {
 	textures: Textures
 	defer textures_destroy(&textures)
-	// 2x2 flat RGBE: (1, 0.5, 0.25), then 128, 128, 128 three times.
+	// 2x2 flat RGBE: (128, 64, 32) at exponent 129, then (128, 128, 128) at 136
+	// three times; a sample is (m + 0.5) * 2^(e - 136), Radiance's definition.
 	hdr := "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n"
 	data := make([dynamic]u8, context.temp_allocator)
 	append(&data, hdr)
@@ -1647,9 +1648,9 @@ test_hdr_textures :: proc(t: ^testing.T) {
 	tex, _ := texture_get(&textures, id)
 	testing.expect(t, tex.hdr && tex.width == 2 && tex.levels == 2, "an HDR texture with its mip")
 	top := textures.hdr_texels[tex.mips[0]]
-	testing.expect_value(t, [3]f32{f32(top.r), f32(top.g), f32(top.b)}, [3]f32{1, 0.5, 0.25})
+	testing.expect_value(t, [3]f32{f32(top.r), f32(top.g), f32(top.b)}, [3]f32{128.5, 64.5, 32.5} / 128)
 	mip := textures.hdr_texels[tex.mips[1]]
-	testing.expect(t, abs(f32(mip.r) - (1 + 3 * 128) / 4.0) < 0.5, "the mip averages in float")
+	testing.expect(t, abs(f32(mip.r) - (128.5 / 128 + 3 * 128.5) / 4) < 0.5, "the mip averages in float")
 
 	// An environment at 100 everywhere: its maps stay at 100.
 	EW, EH :: 16, 8
