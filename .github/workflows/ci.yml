@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/ocurves
-          ref: v0.1.5
+          ref: v0.1.6
           path: ocurves
       - uses: actions/checkout@v4
         with:
