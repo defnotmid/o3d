@@ -4,6 +4,7 @@ import "core:math/linalg"
 import "core:mem"
 import "core:os"
 import image "deps:oicut/image"
+import work "deps:oplat/work"
 
 // Textures: RGBA8 images (sRGB-encoded colour) or HDR ones (linear,
 // half floats) with their mipmap chains, made once and referred to by id.
@@ -191,11 +192,12 @@ texture_add_external :: proc(t: ^Textures, width, height: int) -> Texture_Id {
 
 // Decodes an image in memory (PNG, JPEG, GIF, BMP, TGA, QOI or WebP, by
 // oicut's image package; an animation's first frame; Radiance HDR as an HDR
-// texture) into `t`. Single-thread code, as the loaders that call it: for a
-// thread that is no lane, or where one lane runs (a thin build of a
-// work.Async). oicut's decoders are lane code, so called from one lane of
-// several this would wait for the others.
+// texture) into `t`. Single-thread code, as the loaders that call it: one
+// thread calls it, a lane of several included. oicut's decoders are lane
+// code, which every lane of a lane program would have to call, so it
+// decodes as one lane of one (work.lane_alone).
 texture_decode :: proc(t: ^Textures, data: []u8) -> (Texture_Id, bool) {
+	work.lane_alone()
 	info, err := image.info(data)
 	if err != .None || info.width <= 0 || info.height <= 0 {
 		return 0, false

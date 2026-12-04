@@ -12,6 +12,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import image "deps:oicut/image"
+import work "deps:oplat/work"
 
 // Builds a self-contained glTF 2.0 JSON (with embedded base64 binary buffer)
 // containing:
@@ -1509,4 +1510,37 @@ test_gltf_physical_materials :: proc(t: ^testing.T) {
 	testing.expect(t, mt.clearcoat_map == 10 && mt.clearcoat_roughness_map == 10 && mt.clearcoat_normal_map == 20, "clear coat maps")
 	testing.expect(t, mt.sheen_color_map == 20 && mt.sheen_roughness_map == 20 && mt.sheen_color_transform.tex_coord == 1, "sheen maps")
 	testing.expect(t, mt.transmission_map == 10 && mt.transmission_transform.scale == {2, 2} && mt.thickness_map == 20, "transmission and thickness maps")
+}
+
+// A load is single-thread code: on one lane of several (the others doing
+// something else) its images decode on that lane alone, without waiting
+// for lanes that never make the call.
+@(test)
+test_texture_decode_on_one_lane :: proc(t: ^testing.T) {
+	Load :: struct {
+		png:      []u8,
+		textures: Textures,
+		ids:      [2]Texture_Id,
+	}
+	pixels := [16]u8{255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255}
+	png, _ := image.encode_png(pixels[:], 2, 2, context.temp_allocator)
+	load := Load{png = png}
+	defer textures_destroy(&load.textures)
+	work.run_lanes(4, proc(data: rawptr) {
+		load := (^Load)(data)
+		// Lane 0 loads, then lane 3: neither is joined by the rest.
+		for lane, i in ([2]int{0, 3}) {
+			if here, _ := work.lane_here(); here == lane {
+				load.ids[i], _ = texture_decode(&load.textures, load.png)
+			}
+			work.lane_sync()
+		}
+	}, &load)
+	for id in load.ids {
+		tex, ok := texture_get(&load.textures, id)
+		testing.expect(t, ok && id != 0 && tex.width == 2 && tex.height == 2, "decoded on one lane")
+		if ok && id != 0 {
+			testing.expect_value(t, load.textures.texels[tex.mips[0]], [4]u8{255, 0, 0, 255})
+		}
+	}
 }

@@ -964,10 +964,9 @@ needs), where its shapes would draw garbage.
   time. Where the lanes' stop flag is
   set, `software_render` returns nil on every lane, drawing nothing past
   the stop. Everything else is single-thread code, the loaders
-  included: call it from a thread that is no lane, or where one lane runs
-  (a thin build of a `work.Async`). A load that decodes an image from one
-  lane of several would wait for the others, as oicut's decoders are lane
-  code too. Once the GPU device is lost (`gpu.lost`), `oplatgpu`'s
+  included: one thread calls it, on a thread that is no lane or on one lane
+  of several (a load's images decode there as one lane of one, by
+  `work.lane_alone`, though oicut's decoders are lane code). Once the GPU device is lost (`gpu.lost`), `oplatgpu`'s
   prepare, record and read procs return `.Device`.
 
 ## Next
