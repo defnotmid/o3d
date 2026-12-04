@@ -401,10 +401,12 @@ job: oplatgpu.Job                         // kept per view, reused every frame
 oplatgpu.prepare(&g, &job, &scene, &geos, &shaders, 1920, 1080, &textures)   // makes and uploads (submits its own copies)
 oplatgpu.record(&g, &job, out, &rec)      // later, in the host's recorder: passes only
 
-// CPU: the same pixels, rows banded on the caller's thread pool
+// CPU: the same pixels. Lane code (oplat's work/): alone on a plain thread;
+// in lanes (work.run_lanes, or a wide build of a work.Async), every lane
+// calls it with the same arguments and they share the frame's rows
 sw: o3d.Software
-pixels := o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, pool, &textures)
-// or into the host's own image, with no copy: o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, pool, &textures, out = image_pixels)
+pixels := o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, &textures)
+// or into the host's own image, with no copy: o3d.software_render(&sw, &scene, &geos, &shaders, 1920, 1080, &textures, out = image_pixels)
 ```
 
 ## Custom materials
@@ -860,12 +862,12 @@ needs), where its shapes would draw garbage.
   samples per pixel at the same positions (each a half-float light, as the
   GPU's), shades once per pixel per triangle, and resolves the same way,
   in light, before tone mapping.
-- **Software phases,** each spread over the caller's pool: chunks of the
+- **Software phases,** each spread over the caller's lanes: chunks of the
   drawing order (up to 8192 triangles, so one large mesh splits too) are
   transformed, clipped and counted per band of 8 rows; after a prefix sum
   each chunk lists its triangles in the bands, so a band's list keeps the
   drawing order; then each band clears its rows, draws its list and
-  resolves its pixels. A frame is the same bytes with or without a pool
+  resolves its pixels. A frame is the same bytes on one lane or many
   (tested). Triangles are a structure of arrays, as counting and listing
   read only their row spans. Vertices stay interleaved: the GPU reads them
   as one buffer and the rasterizer gathers whole vertices by index.
@@ -954,11 +956,19 @@ needs), where its shapes would draw garbage.
   background, the far plane's velocity and nearness, the output's pixels)
   writes 8 rows at a time into its lane's own small buffer (oksl's
   `region_targets`), so no frame-sized copy of it is kept.
-- Errors are values (`Error`); no threads of its own: the software
-  renderer runs its phases on the caller's oplat `work.Pool`, whose
-  lanes claim a phase's chunks or bands one at a time. In a job whose
-  stop flag is set, `software_render` returns nil, drawing nothing past
-  the stop.
+- Errors are values (`Error`); no threads of its own: `software_render`
+  and `motion_blur` are lane code for oplat's `work` (no pool is passed).
+  Every lane of the caller's calls them and walks the same frame: lane 0
+  does the single-thread steps, a sync point parts each step from the one
+  that reads it, and the lanes take a phase's chunks or bands one at a
+  time. Where the lanes' stop flag is
+  set, `software_render` returns nil on every lane, drawing nothing past
+  the stop. Everything else is single-thread code, the loaders
+  included: call it from a thread that is no lane, or where one lane runs
+  (a thin build of a `work.Async`). A load that decodes an image from one
+  lane of several would wait for the others, as oicut's decoders are lane
+  code too. Once the GPU device is lost (`gpu.lost`), `oplatgpu`'s
+  prepare, record and read procs return `.Device`.
 
 ## Next
 

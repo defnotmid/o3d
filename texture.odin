@@ -191,7 +191,10 @@ texture_add_external :: proc(t: ^Textures, width, height: int) -> Texture_Id {
 
 // Decodes an image in memory (PNG, JPEG, GIF, BMP, TGA, QOI or WebP, by
 // oicut's image package; an animation's first frame; Radiance HDR as an HDR
-// texture) into `t`.
+// texture) into `t`. Single-thread code, as the loaders that call it: for a
+// thread that is no lane, or where one lane runs (a thin build of a
+// work.Async). oicut's decoders are lane code, so called from one lane of
+// several this would wait for the others.
 texture_decode :: proc(t: ^Textures, data: []u8) -> (Texture_Id, bool) {
 	info, err := image.info(data)
 	if err != .None || info.width <= 0 || info.height <= 0 {

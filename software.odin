@@ -1,6 +1,5 @@
 package o3d
 
-import "base:runtime"
 import "core:math"
 import "core:math/linalg"
 import "core:mem"
@@ -19,8 +18,8 @@ import work "deps:oplat/work"
 // EffectComposer with an OutputPass).
 //
 // A frame (and before it, the shadow map, shadow.odin: depth only, one
-// sample per texel) is three phases, each spread over the caller's pool (nil: run on
-// the caller): chunks of the drawing order (up to CHUNK_TRIS triangles)
+// sample per texel) is three phases, each spread over the caller's lanes
+// (oplat's work/; one on a thread that is no lane): chunks of the drawing order (up to CHUNK_TRIS triangles)
 // run the vertex stage over the vertices they use, clip and keep screen
 // triangles with their corners' values, and count them per band of rows;
 // once the counts are summed, each chunk lists its triangles in the bands,
@@ -83,9 +82,9 @@ Software :: struct {
 	table_textures:     int,
 	// The frame's joint table (joint_table) and each draw's place in it.
 	joint_table:        [dynamic]Mat4,
-	// The post passes' working memory, one per lane (post.odin), and the
+	// What the lanes of the frame's post passes share (post.odin), and the
 	// camera the last frame was drawn through.
-	post_workers:       [dynamic]Post_Worker,
+	post:               Post_Lanes,
 	camera:             Camera,
 	joint_bases:        [dynamic][2]u32,
 	// The frame's chunks are chunks[:chunk_count]; the ones past it keep
@@ -98,8 +97,21 @@ Software :: struct {
 	// Band b's triangles are band_tris[band_start[b]:band_start[b + 1]].
 	band_start:    [dynamic]int,
 	band_tris:     [dynamic]Tri_Ref,
-	// One per lane of a phase (work.lanes; lane 0 alone without a pool).
+	// One per lane of the caller's lanes (work.lane_here).
 	workers:       [dynamic]Worker,
+	// What lane 0 leaves the other lanes of a frame, each written before a
+	// sync point and read after it. The frame's plan; the pass's job, and
+	// per phase of the pass (Pass_Phase) the next item a lane takes
+	// (atomic), with whether the pass was stopped before its band lists
+	// were sized; where the frame's order splits at its snapshot (-1: it has
+	// none); and what
+	// the frame's call returns on every lane.
+	plan:          Frame_Plan,
+	job:           ^Frame_Job,
+	next:          [Pass_Phase]int,
+	pass_stopped:  bool,
+	snapshot:      int,
+	returned:      []u8,
 	// Each shadow light's depth per texel (shadow.size squared), drawn first.
 	shadow_maps:   [MAX_SHADOWS][]f32,
 	// The frame's depth per pixel (`Scene.depth`), drawn after them.
@@ -176,7 +188,7 @@ software_destroy :: proc(s: ^Software) {
 	delete(s.texture_table)
 	delete(s.texture_levels)
 	delete(s.joint_table)
-	post_workers_destroy(&s.post_workers)
+	post_lanes_destroy(&s.post)
 	delete(s.joint_bases)
 	for &c in s.chunks {
 		delete(c.tris)
@@ -322,269 +334,352 @@ worker_destroy :: proc(w: ^Worker) {
 // top: into `out` when it holds them (the caller's image: no copy), else
 // into the renderer's own (returned, borrowed until the next render).
 // `shaders` holds the custom materials' shaders (nil: none); `textures`
-// holds the material textures (nil: none). Run in a job whose stop flag is
-// set (oplat's work.stopped()), it draws nothing past the stop and returns
-// nil (`out` partly written); the renderer draws its next frame as usual.
-software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, width, height: int, pool: ^work.Pool = nil, textures: ^Textures = nil, out: []u8 = nil) -> []u8 {
-	if s.width != width || s.height != height {
-		delete(s.light)
-		delete(s.depth)
-		s.width, s.height = width, height
-		s.light = make([][4]f16, width * height * SAMPLES)
-		s.depth = make([]f32, width * height * SAMPLES)
-	}
-	if len(out) >= width * height * 4 {
-		s.pixels = out[:width * height * 4]
-	} else {
-		if len(s.own) != width * height * 4 {
-			delete(s.own)
-			s.own = make([]u8, width * height * 4)
-		}
-		s.pixels = s.own
-	}
-	view, proj := camera_matrices(scene.camera, width, height)
-	active := expand_draws(&s.expanded, scene, geos, view, proj, width, height)
+// holds the material textures (nil: none).
+//
+// Lane code (oplat's work/): on a thread that is no lane it draws alone; in
+// lanes (work.run_lanes, or a wide build of a work.Async), every lane calls
+// it with the same arguments at the same point, as it would a
+// work.lane_sync, and every lane returns the same slice. Every lane walks
+// the frame: lane 0 does its single-thread steps, a sync point hands what
+// they made to the rest, and the lanes share the chunks and bands of each
+// phase. Lanes grow the renderer's tables, so each lane's
+// context.allocator must be safe to use from every lane (the default heap
+// is) and outlive the renderer. A Software draws one frame at a time. Where
+// the lanes' stop flag is set (work.stopped(), which stays set), it draws
+// nothing past the stop and returns nil (`out` partly written); the
+// renderer draws its next frame as usual.
+software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, width, height: int, textures: ^Textures = nil, out: []u8 = nil) -> []u8 {
+	lane, lanes := work.lane_here()
+	// Lane 0's own: what its single-thread steps keep between them.
+	view, proj: Mat4
+	active: ^Scene
 	lights: [MAX_LIGHTS]Shading_Light
-	nl := shading_lights(active.lights[:], &lights)
-	shading_materials(scene_materials(active), &s.materials, textures)
-	texture_table_build(s, textures)
-	instance_tints(s.materials[:len(active.draws)], &s.expanded)
-	sprite_materials(active, geos, &s.expanded, s.materials[:])
-	// The mirror's view first: its receivers count for the shadows' fit.
-	mv, reflect := mirror_view(active, s.materials[:], geos, view, proj, width, height, &s.expanded)
-	views := [2]Mat4{proj * view, proj * mv.view}
-	shadows: [MAX_SHADOWS]Shadow
-	ns := frame_shadows(active, geos, shaders, views[:1 + int(reflect)], &shadows, &s.expanded)
-	if lanes := work.lane_count(pool); len(s.workers) < lanes {
-		table_grow(&s.workers, lanes)
-	}
-	env := shading_environment(active, textures)
-	bg_tex, bg_intensity, bg_lod := shading_background(active, textures)
-	s.camera = active.camera
-	moving := motion_of(active)
-	depth := needs_depth(active) || moving
-	// The fullscreen passes the bands run, compiled here (the bands only read
-	// them).
-	if bg_tex != 0 {
-		pass_get(&s.programs, .Background)
-	}
-	if moving {
-		pass_get(&s.programs, .Velocity_Far)
-	}
-	job := Frame_Job {
-		s             = s,
-		scene         = active,
-		geos          = geos,
-		shaders       = shaders,
-		textures      = textures,
-		lights        = lights[:nl],
-		env           = env,
-		bg_tex        = bg_tex,
-		bg_intensity  = bg_intensity,
-		bg_lod        = bg_lod,
-		clear         = to_halves(background_clear_light(active)),
-		eye           = active.camera.position,
-		ortho         = active.camera.orthographic,
-		shadows       = shadows,
-		shadow_count  = ns,
-		tone_mapping  = active.tone_mapping,
-		tone_exposure = active.tone_mapping_exposure,
-		fog           = active.fog,
-		fog_color     = linear(active.fog.color),
-	}
-	// Each light's shadow by the frame's shadows (as the GPU's).
-	for si in 0 ..< ns {
-		for &l, li in lights[:nl] {
-			if li == shadows[si].light {
-				l.shadowed = u32(si + 1)
+	mv: Mirror_View
+	reflect, moving, depth: bool
+	ns: int
+	bg_tex: Texture_Id
+	job, mj: Frame_Job
+	if lane == 0 {
+		if s.width != width || s.height != height {
+			delete(s.light)
+			delete(s.depth)
+			s.width, s.height = width, height
+			s.light = make([][4]f16, width * height * SAMPLES)
+			s.depth = make([]f32, width * height * SAMPLES)
+		}
+		if len(out) >= width * height * 4 {
+			s.pixels = out[:width * height * 4]
+		} else {
+			if len(s.own) != width * height * 4 {
+				delete(s.own)
+				s.own = make([]u8, width * height * 4)
+			}
+			s.pixels = s.own
+		}
+		view, proj = camera_matrices(scene.camera, width, height)
+		active = expand_draws(&s.expanded, scene, geos, view, proj, width, height)
+		nl := shading_lights(active.lights[:], &lights)
+		shading_materials(scene_materials(active), &s.materials, textures)
+		texture_table_build(s, textures)
+		instance_tints(s.materials[:len(active.draws)], &s.expanded)
+		sprite_materials(active, geos, &s.expanded, s.materials[:])
+		// The mirror's view first: its receivers count for the shadows' fit.
+		mv, reflect = mirror_view(active, s.materials[:], geos, view, proj, width, height, &s.expanded)
+		views := [2]Mat4{proj * view, proj * mv.view}
+		shadows: [MAX_SHADOWS]Shadow
+		ns = frame_shadows(active, geos, shaders, views[:1 + int(reflect)], &shadows, &s.expanded)
+		if len(s.workers) < lanes {
+			table_grow(&s.workers, lanes)
+		}
+		env := shading_environment(active, textures)
+		bg_intensity, bg_lod: f32
+		bg_tex, bg_intensity, bg_lod = shading_background(active, textures)
+		s.camera = active.camera
+		moving = motion_of(active)
+		depth = needs_depth(active) || moving
+		// The fullscreen passes the bands run, compiled here (the bands only read
+		// them).
+		if bg_tex != 0 {
+			pass_get(&s.programs, .Background)
+		}
+		if moving {
+			pass_get(&s.programs, .Velocity_Far)
+		}
+		job = Frame_Job {
+			s             = s,
+			scene         = active,
+			geos          = geos,
+			shaders       = shaders,
+			textures      = textures,
+			lights        = lights[:nl],
+			env           = env,
+			bg_tex        = bg_tex,
+			bg_intensity  = bg_intensity,
+			bg_lod        = bg_lod,
+			clear         = to_halves(background_clear_light(active)),
+			eye           = active.camera.position,
+			ortho         = active.camera.orthographic,
+			shadows       = shadows,
+			shadow_count  = ns,
+			tone_mapping  = active.tone_mapping,
+			tone_exposure = active.tone_mapping_exposure,
+			fog           = active.fog,
+			fog_color     = linear(active.fog.color),
+		}
+		// Each light's shadow by the frame's shadows (as the GPU's).
+		for si in 0 ..< ns {
+			for &l, li in lights[:nl] {
+				if li == shadows[si].light {
+					l.shadowed = u32(si + 1)
+				}
 			}
 		}
-	}
-	// o3d's draws: each one's variant through the camera and the mirror, its
-	// material's block, and the passes' frame blocks.
-	{
-		nd := len(active.draws)
-		rad, _ := texture_get(textures, env.radiance)
-		shape := frame_shape(lights[:nl], ns, env, rad.hdr, active.fog.kind)
-		joint_table(active, moving, &s.joint_table, &s.joint_bases)
-		table_grow_non_zero(&s.program_ids, nd)
-		table_grow_non_zero(&s.mirror_program_ids, nd)
-		table_grow_non_zero(&s.material_blocks, nd)
-		table_grow_non_zero(&s.shadow_program_ids, nd)
-		table_grow_non_zero(&s.velocity_program_ids, nd)
-		table_grow_non_zero(&s.skinned_draws, nd)
-		if len(active.param_bytes) > 0 {
-			n_quads := (len(active.param_bytes) + 15) / 16
-			table_grow_non_zero(&s.param_data, n_quads)
-			mem.copy(raw_data(s.param_data[:]), raw_data(active.param_bytes[:]), len(active.param_bytes))
-		}
-		for &m, i in s.materials[:nd] {
-			s.program_ids[i], s.mirror_program_ids[i], s.shadow_program_ids[i], s.velocity_program_ids[i] = -1, -1, -1, -1
-			d := &active.draws[i]
-			geo, has_geo := geometry_get_any(geos, &s.expanded, d.geometry)
-			if !has_geo {
-				s.skinned_draws[i] = false
-				continue
+		// o3d's draws: each one's variant through the camera and the mirror, its
+		// material's block, and the passes' frame blocks.
+		{
+			nd := len(active.draws)
+			rad, _ := texture_get(textures, env.radiance)
+			shape := frame_shape(lights[:nl], ns, env, rad.hdr, active.fog.kind)
+			joint_table(active, moving, &s.joint_table, &s.joint_bases)
+			table_grow_non_zero(&s.program_ids, nd)
+			table_grow_non_zero(&s.mirror_program_ids, nd)
+			table_grow_non_zero(&s.material_blocks, nd)
+			table_grow_non_zero(&s.shadow_program_ids, nd)
+			table_grow_non_zero(&s.velocity_program_ids, nd)
+			table_grow_non_zero(&s.skinned_draws, nd)
+			if len(active.param_bytes) > 0 {
+				n_quads := (len(active.param_bytes) + 15) / 16
+				table_grow_non_zero(&s.param_data, n_quads)
+				mem.copy(raw_data(s.param_data[:]), raw_data(active.param_bytes[:]), len(active.param_bytes))
 			}
-			skinned := len(geometry_skin(geos, d.geometry)) > 0 && len(scene_draw_joints(active, i)) > 0
-			s.skinned_draws[i] = skinned
-			if m.shader != 0 {
-				op, has_op := scene_draw_opened_params(active, i)
-				if !shader_draw_valid(shaders, m.shader, m.params, len(active.param_bytes), op, has_op) {
+			for &m, i in s.materials[:nd] {
+				s.program_ids[i], s.mirror_program_ids[i], s.shadow_program_ids[i], s.velocity_program_ids[i] = -1, -1, -1, -1
+				d := &active.draws[i]
+				geo, has_geo := geometry_get_any(geos, &s.expanded, d.geometry)
+				if !has_geo {
+					s.skinned_draws[i] = false
 					continue
 				}
-				sh := shader_get(shaders, m.shader)
-				if !sh.has_position {
-					if ns > 0 {
-						s.shadow_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, false))
+				skinned := len(geometry_skin(geos, d.geometry)) > 0 && len(scene_draw_joints(active, i)) > 0
+				s.skinned_draws[i] = skinned
+				if m.shader != 0 {
+					op, has_op := scene_draw_opened_params(active, i)
+					if !shader_draw_valid(shaders, m.shader, m.params, len(active.param_bytes), op, has_op) {
+						continue
 					}
-					if depth {
-						s.velocity_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, true))
+					sh := shader_get(shaders, m.shader)
+					if !sh.has_position {
+						if ns > 0 {
+							s.shadow_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, false))
+						}
+						if depth {
+							s.velocity_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, true))
+						}
 					}
+					continue
 				}
-				continue
+				if ns > 0 {
+					s.shadow_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, false))
+				}
+				if depth {
+					s.velocity_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, true))
+				}
+				s.program_ids[i] = program_get(&s.programs, program_key(&m, skinned, false, shape))
+				if reflect {
+					s.mirror_program_ids[i] = program_get(&s.programs, program_key(&m, skinned, true, shape))
+				}
+				s.material_blocks[i] = material_block(&m, geo.sprite_table if geo.mode == .Sprites else geo.curve_table)
+				material_handles(s, &s.material_blocks[i], &m)
 			}
-			if ns > 0 {
-				s.shadow_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, false))
-			}
+			frame_block(&s.frame_block, active.camera, active.camera.position, proj * view, width, height, lights[:nl], shadows[:ns], env, active.fog, view, proj)
+			frame_handles(s, &s.frame_block, env, ns, false)
 			if depth {
-				s.velocity_program_ids[i] = program_get(&s.programs, depth_key(&m, skinned, true))
+				opened := opened_camera(active.camera) or_else active.camera
+				ov, op := camera_matrices(opened, width, height)
+				s.frame_block.opened_view = ov
+				s.frame_block.opened_proj = op
+				s.frame_block.opened_eye = {opened.position.x, opened.position.y, opened.position.z, 0}
+				job.opened_view_proj = op * ov
 			}
-			s.program_ids[i] = program_get(&s.programs, program_key(&m, skinned, false, shape))
 			if reflect {
-				s.mirror_program_ids[i] = program_get(&s.programs, program_key(&m, skinned, true, shape))
+				s.frame_block.reflect = {f32(mv.levels - 1), mv.focal, 0, 0}
+				frame_block(&s.mirror_frame_block, active.camera, mv.eye, proj * mv.view, mv.width, mv.height, lights[:nl], shadows[:ns], env, active.fog, mv.view, proj)
+				frame_handles(s, &s.mirror_frame_block, env, ns, true)
+				s.mirror_frame_block.clip_plane = mv.plane
 			}
-			s.material_blocks[i] = material_block(&m, geo.sprite_table if geo.mode == .Sprites else geo.curve_table)
-			material_handles(s, &s.material_blocks[i], &m)
+			job.programs, job.frame_block = s.program_ids[:nd], &s.frame_block
 		}
-		frame_block(&s.frame_block, active.camera, active.camera.position, proj * view, width, height, lights[:nl], shadows[:ns], env, active.fog, view, proj)
-		frame_handles(s, &s.frame_block, env, ns, false)
+		// The tables the passes and the post passes fill, sized here: the
+		// lanes read them after the sync point.
 		if depth {
-			opened := opened_camera(active.camera) or_else active.camera
-			ov, op := camera_matrices(opened, width, height)
-			s.frame_block.opened_view = ov
-			s.frame_block.opened_proj = op
-			s.frame_block.opened_eye = {opened.position.x, opened.position.y, opened.position.z, 0}
-			job.opened_view_proj = op * ov
+			table_grow_non_zero(&s.depth_map, width * height)
+			if moving {
+				table_grow_non_zero(&s.velocity, width * height)
+				table_grow_non_zero(&s.nearness, width * height)
+				table_grow_non_zero(&s.blurred, width * height)
+			}
+		} else {
+			clear(&s.depth_map)
 		}
-		if reflect {
-			s.frame_block.reflect = {f32(mv.levels - 1), mv.focal, 0, 0}
-			frame_block(&s.mirror_frame_block, active.camera, mv.eye, proj * mv.view, mv.width, mv.height, lights[:nl], shadows[:ns], env, active.fog, mv.view, proj)
-			frame_handles(s, &s.mirror_frame_block, env, ns, true)
-			s.mirror_frame_block.clip_plane = mv.plane
-		}
-		job.programs, job.frame_block = s.program_ids[:nd], &s.frame_block
+		table_grow_non_zero(&s.frame, width * height)
+		s.plan = {scene = (^Scene)(rawptr(active)), shadows = ns, depth = depth, moving = moving, reflect = reflect}
 	}
-	for si in 0 ..< ns {
-		sh := &job.shadows[si]
-		size := sh.size
-		if len(s.shadow_maps[si]) != size * size {
-			delete(s.shadow_maps[si])
-			s.shadow_maps[si] = make([]f32, size * size)
+	work.lane_sync()
+	plan := s.plan
+	for si in 0 ..< plan.shadows {
+		if lane == 0 {
+			sh := &job.shadows[si]
+			size := sh.size
+			if len(s.shadow_maps[si]) != size * size {
+				delete(s.shadow_maps[si])
+				s.shadow_maps[si] = make([]f32, size * size)
+			}
+			texture_table_set(s, Table_Frame(int(Table_Frame.Shadow0) + si), oksl.channel_image(s.shadow_maps[si], size, size))
+			shadow_casters(active, geos, shaders, sh, &s.order, &s.expanded)
+			frame_block_shadow(&s.shadow_frame_blocks[si], sh^)
+			job.shadow_index = si
+			job.programs = s.shadow_program_ids[:len(active.draws)]
+			job.frame_block = &s.shadow_frame_blocks[si]
+			job.view_proj, job.width, job.height, job.depth_only = sh.view_proj, size, size, true
+			job.depth_target, job.own_side = s.shadow_maps[si], false
+			pass_begin(s, active, geos, &job, 0, len(s.order))
 		}
-		texture_table_set(s, Table_Frame(int(Table_Frame.Shadow0) + si), oksl.channel_image(s.shadow_maps[si], size, size))
-		shadow_casters(active, geos, shaders, sh, &s.order, &s.expanded)
-		frame_block_shadow(&s.shadow_frame_blocks[si], sh^)
-		job.shadow_index = si
-		job.programs = s.shadow_program_ids[:len(active.draws)]
-		job.frame_block = &s.shadow_frame_blocks[si]
-		job.view_proj, job.width, job.height, job.depth_only = sh.view_proj, size, size, true
-		job.depth_target, job.own_side = s.shadow_maps[si], false
-		run_pass(s, active, geos, &job, pool, draw_depth_band, 0, len(s.order))
+		run_pass(s, lane, draw_depth_band)
 	}
-	job.frame_block = &s.frame_block
 	// The frame's depth, each custom material with position by its own vertex
 	// stage, with motion blur its velocity and nearness too.
-	if depth {
-		table_grow_non_zero(&s.depth_map, width * height)
-		texture_table_set(s, .Depth, oksl.channel_image(s.depth_map[:width * height], width, height))
-		depth_draws(active, geos, shaders, proj * view, &s.order, &s.expanded)
-		job.view_proj, job.width, job.height, job.depth_only = proj * view, width, height, true
-		job.depth_target, job.own_side = s.depth_map[:width * height], true
-		job.programs = s.velocity_program_ids[:len(active.draws)]
-		if moving {
-			table_grow_non_zero(&s.velocity, width * height)
-			table_grow_non_zero(&s.nearness, width * height)
-			job.velocity, job.nearness, job.camera = s.velocity[:width * height], s.nearness[:width * height], active.camera
-			job.opened_far = job.opened_view_proj * linalg.inverse(proj * view)
+	if plan.depth {
+		if lane == 0 {
+			job.frame_block = &s.frame_block
+			texture_table_set(s, .Depth, oksl.channel_image(s.depth_map[:width * height], width, height))
+			depth_draws(active, geos, shaders, proj * view, &s.order, &s.expanded)
+			job.view_proj, job.width, job.height, job.depth_only = proj * view, width, height, true
+			job.depth_target, job.own_side = s.depth_map[:width * height], true
+			job.programs = s.velocity_program_ids[:len(active.draws)]
+			if moving {
+				job.velocity, job.nearness, job.camera = s.velocity[:width * height], s.nearness[:width * height], active.camera
+				job.opened_far = job.opened_view_proj * linalg.inverse(proj * view)
+			}
+			pass_begin(s, active, geos, &job, 0, len(s.order))
 		}
-		run_pass(s, active, geos, &job, pool, draw_depth_band, 0, len(s.order))
+		run_pass(s, lane, draw_depth_band)
+	}
+	if plan.reflect {
+		reflection, runs: oksl.Channel_Image
+		if lane == 0 {
+			// The mirror's light in the frame's samples at its size: its pass
+			// with the mirrored camera, front faces turned, what is behind the
+			// plane clipped, cleared to nothing (the environment shows there).
+			mirror_order(active, geos, shaders, s.materials[:], mv.view, proj, &s.order, &s.expanded)
+			reflection = frame_map(&s.reflection_texels, &s.reflection_levels, mv.width, mv.height, mv.levels)
+			runs = frame_map(&s.runs_texels, &s.runs_levels, mv.width, mv.height, mv.levels)
+			n := mv.width * mv.height
+			table_grow_non_zero(&s.mirror_runs, mv.width * mv.height * SAMPLES)
+			mj = job
+			mj.velocity, mj.nearness = nil, nil
+			mj.frame_block = &s.mirror_frame_block
+			mj.view_proj, mj.width, mj.height, mj.depth_only = proj * mv.view, mv.width, mv.height, false
+			mj.eye, mj.mirrored, mj.clip = mv.eye, true, mv.plane
+			mj.programs = s.mirror_program_ids[:len(active.draws)]
+			mj.bg_tex, mj.clear = 0, {}
+			mj.capture_into = s.reflection_texels[:n]
+			mj.runs = s.mirror_runs[:mv.width * mv.height * SAMPLES]
+			mj.capture_runs = s.runs_texels[:n]
+			pass_begin(s, active, geos, &mj, 0, len(s.order))
+		}
+		run_pass(s, lane, draw_band)
+		if lane == 0 {
+			oksl.channel_build_levels(reflection)
+			oksl.channel_build_levels(runs)
+			texture_table_set(s, .Reflection, reflection)
+			texture_table_set(s, .Reflection_Runs, runs)
+		}
+	}
+	// The frame's order, and where it splits: the draws before `s.snapshot`
+	// are drawn first when transmissive draws follow them (-1: none do).
+	if lane == 0 {
 		job.velocity, job.nearness = nil, nil
-	} else {
-		clear(&s.depth_map)
+		job.frame_block = &s.frame_block
+		job.programs = s.program_ids[:len(active.draws)]
+		s.snapshot = draw_order(active, geos, shaders, view, proj, &s.order, &s.expanded)
+		job.view_proj, job.width, job.height, job.depth_only = proj * view, width, height, false
+		if bg_tex != 0 {
+			job.inv_vp = linalg.inverse(job.view_proj)
+		}
+		if s.snapshot == len(s.order) {
+			s.snapshot = -1
+		}
 	}
-	job.programs = s.program_ids[:len(active.draws)]
-	if reflect {
-		// The mirror's light in the frame's samples at its size: its pass
-		// with the mirrored camera, front faces turned, what is behind the
-		// plane clipped, cleared to nothing (the environment shows there).
-		mirror_order(active, geos, shaders, s.materials[:], mv.view, proj, &s.order, &s.expanded)
-		reflection := frame_map(&s.reflection_texels, &s.reflection_levels, mv.width, mv.height, mv.levels)
-		runs := frame_map(&s.runs_texels, &s.runs_levels, mv.width, mv.height, mv.levels)
-		n := mv.width * mv.height
-		table_grow_non_zero(&s.mirror_runs, mv.width * mv.height * SAMPLES)
-		mj := job
-		mj.view_proj, mj.width, mj.height, mj.depth_only = proj * mv.view, mv.width, mv.height, false
-		mj.eye, mj.mirrored, mj.clip = mv.eye, true, mv.plane
-		mj.programs, mj.frame_block = s.mirror_program_ids[:len(active.draws)], &s.mirror_frame_block
-		mj.bg_tex, mj.clear = 0, {}
-		mj.capture_into = s.reflection_texels[:n]
-		mj.runs = s.mirror_runs[:mv.width * mv.height * SAMPLES]
-		mj.capture_runs = s.runs_texels[:n]
-		run_pass(s, active, geos, &mj, pool, draw_band, 0, len(s.order))
-		oksl.channel_build_levels(reflection)
-		oksl.channel_build_levels(runs)
-		texture_table_set(s, .Reflection, reflection)
-		texture_table_set(s, .Reflection_Runs, runs)
-	}
-	snapshot := draw_order(active, geos, shaders, view, proj, &s.order, &s.expanded)
-	job.view_proj, job.width, job.height, job.depth_only = proj * view, width, height, false
-	if bg_tex != 0 {
-		job.inv_vp = linalg.inverse(job.view_proj)
-	}
-	if snapshot < len(s.order) {
+	work.lane_sync()
+	if s.snapshot >= 0 {
 		// The frame so far, its light resolved and mipmapped, for the
 		// transmissive draws after it.
-		frame := frame_map(&s.snapshot_texels, &s.snapshot_levels, width, height, oksl.channel_level_count(width, height))
-		job.capture_into = s.snapshot_texels[:width * height]
-		run_pass(s, active, geos, &job, pool, draw_band, 0, snapshot)
-		job.capture_into = nil
-		// Mipmapped as the GPU's snapshot is (three.js's too).
-		oksl.channel_build_levels(frame)
-		texture_table_set(s, .Snapshot, frame)
-		job.keep = true
+		frame: oksl.Channel_Image
+		if lane == 0 {
+			frame = frame_map(&s.snapshot_texels, &s.snapshot_levels, width, height, oksl.channel_level_count(width, height))
+			job.capture_into = s.snapshot_texels[:width * height]
+			pass_begin(s, active, geos, &job, 0, s.snapshot)
+		}
+		run_pass(s, lane, draw_band)
+		if lane == 0 {
+			job.capture_into = nil
+			// Mipmapped as the GPU's snapshot is (three.js's too).
+			oksl.channel_build_levels(frame)
+			texture_table_set(s, .Snapshot, frame)
+			job.keep = true
+		}
 	}
 	// The frame's light, resolved by the bands, then its post passes as the
 	// GPU's: blurred along its motion, its bloom, then through its depth of
 	// field or straight to the output (tone mapped and encoded).
-	table_grow_non_zero(&s.frame, width * height)
-	job.light_into = s.frame[:width * height]
-	run_pass(s, active, geos, &job, pool, draw_band, snapshot if job.keep else 0, len(s.order))
+	if lane == 0 {
+		job.light_into = s.frame[:width * height]
+		pass_begin(s, active, geos, &job, max(s.snapshot, 0), len(s.order))
+	}
+	run_pass(s, lane, draw_band)
 	frame := s.frame[:width * height]
-	if moving {
-		table_grow_non_zero(&s.blurred, width * height)
-		motion_blur(&s.motion, frame, s.velocity[:], s.nearness[:], width, height, motion_params(active.camera, height), s.blurred[:width * height], pool)
+	camera := plan.scene.camera
+	if plan.moving {
+		motion_blur(&s.motion, frame, s.velocity[:], s.nearness[:], width, height, motion_params(camera, height), s.blurred[:width * height])
 		frame = s.blurred[:width * height]
 	}
 	bloom: Bloom_Output
-	if chain, bloomed := bloom_of(active.bloom, width, height); bloomed {
-		bloom = bloom_run(&s.bloom, chain, frame, width, height, &s.programs, &s.post_workers, pool)
+	if chain, bloomed := bloom_of(plan.scene.bloom, width, height); bloomed {
+		bloom = bloom_run(&s.post, &s.bloom, chain, frame, width, height, &s.programs)
 	}
-	if focus, blurred := focus_of(active.camera, height); blurred {
-		depth_of_field(s, frame, focus, active.camera, active.tone_mapping, active.tone_mapping_exposure, bloom, pool)
+	if focus, blurred := focus_of(camera, height); blurred {
+		depth_of_field(s, frame, focus, camera, plan.scene.tone_mapping, plan.scene.tone_mapping_exposure, bloom)
 	} else {
-		block := post_output_block(width, height, active.tone_mapping, active.tone_mapping_exposure, bloom.gain)
+		if lane == 0 {
+			post_begin(&s.post, &s.programs, {.Output})
+		}
+		work.lane_sync()
+		block := post_output_block(width, height, plan.scene.tone_mapping, plan.scene.tone_mapping_exposure, bloom.gain)
 		maps := #partial Post_Images{.Light = oksl.channel_image(frame, width, height), .Bloom = oksl.channel_image(bloom.glow, bloom.width, bloom.height)}
-		post_run_pixels(&s.programs, &s.post_workers, .Output, &block, maps, s.pixels, width, height, pool)
+		post_run_pixels(&s.post, 0, &s.programs, .Output, &block, maps, s.pixels, width, height)
+		work.lane_sync()
 	}
-	if work.stopped() {
-		// The phases since the stop ran no items (oplat starts no lanes
-		// once it is set): no frame.
-		return nil
+	if lane == 0 {
+		// Every lane is done, so a stop not set here cut nothing short.
+		s.returned = nil if work.stopped() else s.pixels
 	}
-	return s.pixels
+	work.lane_sync()
+	pixels := s.returned
+	if lane == 0 {
+		// The frame's own, not kept past it (the lanes have read theirs).
+		s.job, s.plan = nil, {}
+	}
+	return pixels
 }
 
+// The frame's plan, lane 0's for the lanes walking the frame with it: the
+// scene as drawn (expand_draws), and the passes it has.
+@(private)
+Frame_Plan :: struct {
+	scene:                         ^Scene,
+	shadows:                       int,
+	depth, moving, reflect: bool,
+}
 
 // A frame map (the snapshot, or the reflection's light or runs) as the
 // GPU's frame sampler reads it, linearly and clamped: `width x height`
@@ -615,23 +710,63 @@ software_depth :: proc "contextless" (s: ^Software) -> []f32 {
 	return s.depth_map[:]
 }
 
-// The phases over the draws `s.order[first:last]` into a `job.width x
-// job.height` target, its bands drawn by `draw`.
+// The phases of a pass, the items each is shared in.
+@(private)
+Pass_Phase :: enum {
+	Transform, // chunks
+	List,      // chunks
+	Draw,      // bands
+}
+
+// On lane 0, before the lanes' run_pass: the pass over the draws
+// `s.order[first:last]` into `job`'s `job.width x job.height` target.
 @(private = "file")
-run_pass :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, job: ^Frame_Job, pool: ^work.Pool, draw: proc(data: rawptr, band, worker: int), first, last: int) {
+pass_begin :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, job: ^Frame_Job, first, last: int) {
 	make_chunks(s, scene, geos, first, last)
 	job.bands = (job.height + BAND_ROWS - 1) / BAND_ROWS
 	table_grow_non_zero(&s.chunk_bands, s.chunk_count * job.bands)
-	parallel(pool, s.chunk_count, job, transform_chunk)
-	if work.stopped() {
-		// Some chunks' band counts may be unwritten (stale or never set):
-		// sum_bands would size band_tris from them. software_render ends
-		// the frame.
-		return
+	// Lane 0's own, until the frame's last sync point (software_render).
+	s.job, s.next, s.pass_stopped = (^Frame_Job)(rawptr(job)), {}, false
+}
+
+// The pass lane 0 began (pass_begin), on every lane: its chunks transformed
+// and counted into the bands, the bands' lists sized by lane 0, the chunks
+// listed, then the bands drawn by `draw`. A sync point parts each phase
+// from the one that reads it, and the pass is whole at its last.
+@(private = "file")
+run_pass :: proc(s: ^Software, lane: int, draw: proc(data: rawptr, band, worker: int)) {
+	work.lane_sync()
+	job := s.job
+	for {
+		ci := lane_take(&s.next[.Transform], s.chunk_count) or_break
+		transform_chunk(job, ci, lane)
 	}
-	sum_bands(s, job.bands)
-	parallel(pool, s.chunk_count, job, list_chunk)
-	parallel(pool, job.bands, job, draw)
+	work.lane_sync()
+	if lane == 0 {
+		// Every lane is done, so a stop not set here left no chunk out.
+		// After one, some chunks' band counts may be unwritten (stale or
+		// never set), and sum_bands would size band_tris from them: the
+		// pass lists and draws nothing.
+		s.pass_stopped = work.stopped()
+		if !s.pass_stopped {
+			sum_bands(s, job.bands)
+		}
+	}
+	work.lane_sync()
+	if !s.pass_stopped {
+		for {
+			ci := lane_take(&s.next[.List], s.chunk_count) or_break
+			list_chunk(job, ci, lane)
+		}
+	}
+	work.lane_sync()
+	if !s.pass_stopped {
+		for {
+			band := lane_take(&s.next[.Draw], job.bands) or_break
+			draw(job, band, lane)
+		}
+	}
+	work.lane_sync()
 }
 
 // Splits the drawing order into chunks of about CHUNK_TRIS triangles: a
@@ -987,34 +1122,15 @@ emit :: proc(c: ^Chunk, clip: [3]Vec4, values: [3][^]f32, keep: ^Corner_Floats, 
 	append(&c.tris, t)
 }
 
-// Runs `fn(data, i, lane)` for every i in 0 ..< count on the pool's lanes
-// (work.lanes; the caller's alone without a pool): each lane claims the
-// next item until none is left, so items of uneven cost spread over the
-// lanes, and `lane` picks the scratch the caller sized to work.lane_count.
-// Items run in the caller's context, each lane with its own temp
-// allocator; a lane claims no more once its job's stop flag is set.
+// The next of a phase's `count` items for the calling lane, `next` the
+// phase's count of the items taken (atomic, 0 before the phase): each lane
+// takes items until none is left, so items of uneven cost spread over the
+// lanes. None once the lanes' stop flag is set.
 @(private)
-parallel :: proc(pool: ^work.Pool, count: int, data: rawptr, fn: proc(data: rawptr, i, lane: int)) {
-	Claim :: struct {
-		next:  int, // atomic: the next item
-		count: int,
-		data:  rawptr,
-		fn:    proc(data: rawptr, i, lane: int),
-		ctx:   runtime.Context,
+lane_take :: proc(next: ^int, count: int) -> (i: int, ok: bool) {
+	if work.stopped() {
+		return
 	}
-	c := Claim{count = count, data = data, fn = fn, ctx = context}
-	work.lanes(pool, count, proc(p: rawptr, lane, _: int) {
-		c := (^Claim)(p)
-		temp := context.temp_allocator
-		context = c.ctx
-		context.temp_allocator = temp
-		for !work.stopped() {
-			i := sync.atomic_add(&c.next, 1)
-			if i >= c.count {
-				return
-			}
-			c.fn(c.data, i, lane)
-		}
-	}, &c)
+	i = sync.atomic_add(next, 1)
+	return i, i < count
 }
-

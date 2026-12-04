@@ -123,39 +123,57 @@ build_small_scene :: proc(scene: ^o3d.Scene, geos: ^o3d.Geometries, textures: ^o
 	append(&scene.draws, o3d.Draw{o3d.plane(geos, 1.4, 1.2), o3d.compose({0.2, 0.6, 1.4}, {0, 0.3, 0}), glass})
 }
 
+// A case's frames on `lanes` lanes (work.run_lanes once, the frames inside
+// it: every lane calls software_render, lane 0 times it).
 run_case :: proc(
 	label: string,
 	sw: ^o3d.Software,
 	scene: ^o3d.Scene,
 	geos: ^o3d.Geometries,
 	textures: ^o3d.Textures,
-	pool: ^work.Pool,
+	lanes: int,
 	width, height: int,
 	warmup, iters: int,
 	shaders: ^o3d.Shaders = nil,
 ) -> u64 {
+	Case :: struct {
+		sw:            ^o3d.Software,
+		scene:         ^o3d.Scene,
+		geos:          ^o3d.Geometries,
+		shaders:       ^o3d.Shaders,
+		textures:      ^o3d.Textures,
+		width, height: int,
+		warmup:        int,
+		samples_us:    []f64,
+		digest:        u64,
+	}
 	samples_us := make([]f64, iters)
 	defer delete(samples_us)
-
-	// Warmup allocates all internal scratch tables on Software and Scene.
-	pixels: []u8
-	for _ in 0 ..< warmup {
-		pixels = o3d.software_render(sw, scene, geos, shaders, width, height, pool, textures)
-	}
-	digest := fnv1a64(pixels)
-
-	// Measured iterations enforce zero heap/temp allocations on single-threaded runs.
-	for i in 0 ..< iters {
-		t0 := time.tick_now()
-		if pool == nil {
-			no_allocations()
-			pixels = o3d.software_render(sw, scene, geos, shaders, width, height, nil, textures)
-		} else {
-			pixels = o3d.software_render(sw, scene, geos, shaders, width, height, pool, textures)
+	c := Case{sw, scene, geos, shaders, textures, width, height, warmup, samples_us, 0}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		c := (^Case)(data)
+		lane, lanes := work.lane_here()
+		// Warmup allocates all internal scratch tables on Software and Scene.
+		pixels: []u8
+		for _ in 0 ..< c.warmup {
+			pixels = o3d.software_render(c.sw, c.scene, c.geos, c.shaders, c.width, c.height, c.textures)
 		}
-		dt := time.tick_since(t0)
-		samples_us[i] = time.duration_microseconds(dt)
-	}
+		if lane == 0 {
+			c.digest = fnv1a64(pixels)
+		}
+		// Measured iterations enforce zero heap/temp allocations on one lane.
+		for i in 0 ..< len(c.samples_us) {
+			t0 := time.tick_now()
+			if lanes == 1 {
+				no_allocations()
+			}
+			o3d.software_render(c.sw, c.scene, c.geos, c.shaders, c.width, c.height, c.textures)
+			if lane == 0 {
+				c.samples_us[i] = time.duration_microseconds(time.tick_since(t0))
+			}
+		}
+	}, &c)
+	digest := c.digest
 
 	slice.sort(samples_us)
 	p50 := samples_us[iters / 2]
@@ -427,10 +445,7 @@ main :: proc() {
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)
 
-	pool: work.Pool
-	pool_ok := work.pool_init(&pool, 4)
-	assert(pool_ok, "pool_init")
-	defer work.pool_destroy(&pool)
+	LANES :: 5
 
 	{
 		geos: o3d.Geometries
@@ -439,9 +454,9 @@ main :: proc() {
 		defer o3d.scene_destroy(&scene)
 		build_small_scene(&scene, &geos, nil)
 
-		d0 := run_case("small_untextured (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
-		d1 := run_case("small_untextured (pool)", &sw, &scene, &geos, nil, &pool, W, H, WARMUP, ITERS)
-		assert(d0 == d1, "small_untextured 1T vs pool digest mismatch")
+		d0 := run_case("small_untextured (1T, 0-alloc)", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS)
+		d1 := run_case("small_untextured (5 lanes)", &sw, &scene, &geos, nil, LANES, W, H, WARMUP, ITERS)
+		assert(d0 == d1, "small_untextured 1T vs lanes digest mismatch")
 	}
 
 	{
@@ -469,9 +484,9 @@ main :: proc() {
 		append(&scene.draws, o3d.Draw{circle, o3d.compose({-1, 1.2, 0.8}, {0, 0.3, 0}, {0.5, 0.5, 0.5}), solid})
 		append(&scene.draws, o3d.Draw{circle, o3d.compose({1, 1.2, 0.8}, {0, -0.3, 0}, {0.5, 0.5, 0.5}), clear})
 
-		d0 := run_case("small_curves     (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
-		d1 := run_case("small_curves     (pool)", &sw, &scene, &geos, nil, &pool, W, H, WARMUP, ITERS)
-		assert(d0 == d1, "small_curves 1T vs pool digest mismatch")
+		d0 := run_case("small_curves     (1T, 0-alloc)", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS)
+		d1 := run_case("small_curves     (5 lanes)", &sw, &scene, &geos, nil, LANES, W, H, WARMUP, ITERS)
+		assert(d0 == d1, "small_curves 1T vs lanes digest mismatch")
 	}
 
 	{
@@ -483,9 +498,9 @@ main :: proc() {
 		defer o3d.scene_destroy(&scene)
 		build_small_scene(&scene, &geos, &textures)
 
-		dt0 := run_case("small_textured   (1T, 0-alloc)", &sw, &scene, &geos, &textures, nil, W, H, WARMUP, ITERS)
-		dt1 := run_case("small_textured   (pool)", &sw, &scene, &geos, &textures, &pool, W, H, WARMUP, ITERS)
-		assert(dt0 == dt1, "small_textured 1T vs pool digest mismatch")
+		dt0 := run_case("small_textured   (1T, 0-alloc)", &sw, &scene, &geos, &textures, 1, W, H, WARMUP, ITERS)
+		dt1 := run_case("small_textured   (5 lanes)", &sw, &scene, &geos, &textures, LANES, W, H, WARMUP, ITERS)
+		assert(dt0 == dt1, "small_textured 1T vs lanes digest mismatch")
 
 		EW, EH :: 64, 32
 		env_px: [EW * EH * 4]u8
@@ -508,9 +523,9 @@ main :: proc() {
 		scene.environment = env_id
 		scene.background = env_id
 
-		de0 := run_case("small_env        (1T, 0-alloc)", &sw, &scene, &geos, &textures, nil, W, H, WARMUP, ITERS)
-		de1 := run_case("small_env        (pool)", &sw, &scene, &geos, &textures, &pool, W, H, WARMUP, ITERS)
-		assert(de0 == de1, "small_env 1T vs pool digest mismatch")
+		de0 := run_case("small_env        (1T, 0-alloc)", &sw, &scene, &geos, &textures, 1, W, H, WARMUP, ITERS)
+		de1 := run_case("small_env        (5 lanes)", &sw, &scene, &geos, &textures, LANES, W, H, WARMUP, ITERS)
+		assert(de0 == de1, "small_env 1T vs lanes digest mismatch")
 	}
 
 	{
@@ -579,7 +594,7 @@ main :: proc() {
 			scene.camera = {position = {0.4, 1.4, 3.8}, target = {-0.2, 0.8, 0}, fov = 45, near = 0.1, far = 30}
 			append(&scene.lights, o3d.Light{kind = .Directional, color = {1, 0.95, 0.85}, intensity = 2.6, position = {2, 4, 3}})
 			o3d.gltf_draw(&scene, &model, anim = 0, time = f32(w) * 0.1, morphs = {{name = "Flare", weight = 0.8}})
-			pixels = o3d.software_render(&sw, &scene, &geos, nil, W, H, nil, nil)
+			pixels = o3d.software_render(&sw, &scene, &geos, nil, W, H, nil)
 		}
 		for i in 0 ..< ITERS {
 			t0 := time.tick_now()
@@ -589,7 +604,7 @@ main :: proc() {
 				scene.camera = {position = {0.4, 1.4, 3.8}, target = {-0.2, 0.8, 0}, fov = 45, near = 0.1, far = 30}
 				append(&scene.lights, o3d.Light{kind = .Directional, color = {1, 0.95, 0.85}, intensity = 2.6, position = {2, 4, 3}})
 				o3d.gltf_draw(&scene, &model, anim = 0, time = 0.65, morphs = {{name = "Flare", weight = 0.8}})
-				pixels = o3d.software_render(&sw, &scene, &geos, nil, W, H, nil, nil)
+				pixels = o3d.software_render(&sw, &scene, &geos, nil, W, H, nil)
 			}
 			samples_us[i] = time.duration_microseconds(time.tick_since(t0))
 		}
@@ -647,7 +662,7 @@ main :: proc() {
 		append(&scene.draws, o3d.Draw{wire_id, o3d.compose({-0.6, 0.4, 0.2}), wire_mat})
 		append(&scene.draws, o3d.Draw{pt_id, o3d.compose(), pt_mat})
 
-		run_case("small_manim      (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
+		run_case("small_manim      (1T, 0-alloc)", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS)
 	}
 
 	{
@@ -673,10 +688,10 @@ main :: proc() {
 		wm.shader = wave_id
 		wm.params = wp
 		append(&scene.draws, o3d.Draw{sph, o3d.compose({0, 0.5, 0}), wm})
-		d_wave := run_case("small_custom_wave (1T,0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+		d_wave := run_case("small_custom_wave (1T,0-alloc)", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS, &shaders)
 
 		scene.draws.material[0].shader = wave_sp
-		d_wave_sp := run_case("small_custom_wave_sparse", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+		d_wave_sp := run_case("small_custom_wave_sparse", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS, &shaders)
 		assert(d_wave == d_wave_sp, "wave full vs sparse digest mismatch")
 
 		o3d.scene_clear(&scene)
@@ -685,10 +700,10 @@ main :: proc() {
 		pm.shader = pulse_id
 		pm.params = o3d.scene_params(&scene, Pulse_Params{time = 1.75, color = {0.95, 0.35, 0.55}})
 		append(&scene.draws, o3d.Draw{o3d.plane(&geos, 4.0, 3.0), o3d.compose({0, 0, 0}), pm})
-		d_pulse := run_case("small_custom_pulse(1T,0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+		d_pulse := run_case("small_custom_pulse(1T,0-alloc)", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS, &shaders)
 
 		scene.draws.material[0].shader = pulse_sp
-		d_pulse_sp := run_case("small_custom_pulse_sparse", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS, &shaders)
+		d_pulse_sp := run_case("small_custom_pulse_sparse", &sw, &scene, &geos, nil, 1, W, H, WARMUP, ITERS, &shaders)
 		assert(d_pulse == d_pulse_sp, "pulse full vs sparse digest mismatch")
 	}
 

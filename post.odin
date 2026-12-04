@@ -2,11 +2,12 @@ package o3d
 
 // The frame's passes after its light on the CPU: shaders/post.frag's
 // programs (shading.odin's POST_PASSES), each run by oksl over its target
-// in bands of rows across a pool's threads, as the GPU draws them
+// in bands of rows across the caller's lanes, as the GPU draws them
 // (`oplatgpu`'s post_draw): the output, bloom's chain, the depth of
 // field's phases and the motion blur's.
 
 import "core:mem"
+import "core:slice"
 
 import "deps:oksl"
 import work "deps:oplat/work"
@@ -28,12 +29,35 @@ Post_Worker :: struct {
 	band: [dynamic][4]f32,
 }
 
-post_workers_destroy :: proc(workers: ^[dynamic]Post_Worker) {
-	for &w in workers {
+// What the lanes of a chain of post passes share: a Post_Worker per lane,
+// and per pass of the chain the next band a lane takes (atomic).
+Post_Lanes :: struct {
+	workers: [dynamic]Post_Worker,
+	next:    [dynamic]int,
+}
+
+post_lanes_destroy :: proc(pl: ^Post_Lanes) {
+	for &w in pl.workers {
 		oksl.scratch_destroy(&w.vm)
 		delete(w.band)
 	}
-	delete(workers^)
+	delete(pl.workers)
+	delete(pl.next)
+}
+
+// On lane 0, before the sync point a chain of post passes starts with:
+// compiles the chain's `passes` (the lanes only read them), and sizes
+// `pl` to the lanes and to the chain's passes, none of their bands taken.
+@(private)
+post_begin :: proc(pl: ^Post_Lanes, p: ^Programs, passes: []Pass) {
+	for pass in passes {
+		pass_get(p, pass)
+	}
+	if _, lanes := work.lane_here(); len(pl.workers) < lanes {
+		resize(&pl.workers, lanes)
+	}
+	resize(&pl.next, len(passes))
+	slice.zero(pl.next[:])
 }
 
 @(private = "file")
@@ -46,7 +70,6 @@ Post_Job :: struct {
 	targets:       [][][4]f32,
 	pixels:        []u8,
 	width, height: int,
-	workers:       []Post_Worker,
 }
 
 // Builds the shared Post_Block for the `.Output` tone-mapping pass.
@@ -59,49 +82,53 @@ post_output_block :: proc "contextless" (width, height: int, tone_mapping: Tone_
 	}
 }
 
-// Post pass `pass` over `width x height` into `targets` (one per output
-// location, `width x height` texels each), reading `maps` (one not given
-// reads 0), its block from `block`. `workers` grows to one per lane. A
-// stopped job (oplat's work.stopped()) leaves `targets` partly written.
-post_run :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, targets: [][][4]f32, width, height: int, pool: ^work.Pool) {
-	post_bands(p, workers, pass, block, maps, {targets = targets, width = width, height = height}, pool)
+// Post pass `pass`, the `k`th of its chain (post_begin), over `width x
+// height` into `targets` (one per output location, `width x height` texels
+// each), reading `maps` (one not given reads 0), its block from `block`.
+// Lane code with no sync point: every lane calls it with the same
+// arguments, after the sync point its chain's post_begin or the pass it
+// reads is followed by, and takes bands until none is left; the targets
+// are whole at the lanes' next sync point. Stopped lanes (oplat's
+// work.stopped()) leave `targets` partly written.
+@(private)
+post_run :: proc(pl: ^Post_Lanes, k: int, p: ^Programs, pass: Pass, block: ^Post_Block, maps: Post_Images, targets: [][][4]f32, width, height: int) {
+	post_bands(pl, k, p, pass, block, maps, {targets = targets, width = width, height = height})
 }
 
 // Post pass `pass`'s light (sRGB-encoded, premultiplied) into `pixels`
 // (RGBA8, `width x height`), as post_run reads; the light stays in its
 // lane's Post_Worker, STAGE_ROWS at a time, until it is packed.
-post_run_pixels :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, pixels: []u8, width, height: int, pool: ^work.Pool) {
-	post_bands(p, workers, pass, block, maps, {pixels = pixels[:width * height * 4], width = width, height = height}, pool)
+@(private)
+post_run_pixels :: proc(pl: ^Post_Lanes, k: int, p: ^Programs, pass: Pass, block: ^Post_Block, maps: Post_Images, pixels: []u8, width, height: int) {
+	post_bands(pl, k, p, pass, block, maps, {pixels = pixels[:width * height * 4], width = width, height = height})
 }
 
 @(private = "file")
-post_bands :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, job: Post_Job, pool: ^work.Pool) {
-	job := job
+post_bands :: proc(pl: ^Post_Lanes, k: int, p: ^Programs, pass: Pass, block: ^Post_Block, maps: Post_Images, job: Post_Job) {
+	j := job
 	x := pass_get(p, pass)
-	if x == nil || job.width <= 0 || job.height <= 0 {
+	if x == nil || j.width <= 0 || j.height <= 0 {
 		return
 	}
-	job.x, job.block, job.maps = x, block^, maps
-	for k in Pass_Map {
-		job.block.maps[k] = Gpu_Texture(k)
+	j.x, j.block, j.maps = x, block^, maps
+	for m in Pass_Map {
+		j.block.maps[m] = Gpu_Texture(m)
 	}
-	job.block.linear_sampler = SAMPLER_FRAME
-	job.spans[0], job.push = pass_span(&job.block)
-	if lanes := work.lane_count(pool); len(workers) < lanes {
-		resize(workers, lanes)
-	}
-	job.workers = workers[:]
-	parallel(pool, (job.height + POST_ROWS - 1) / POST_ROWS, &job, proc(data: rawptr, band, worker: int) {
-		j := (^Post_Job)(data)
-		w := &j.workers[worker]
+	j.block.linear_sampler = SAMPLER_FRAME
+	j.spans[0], j.push = pass_span(&j.block)
+	lane, _ := work.lane_here()
+	w := &pl.workers[lane]
+	program, push := &j.x.pipeline.fragment.program, mem.ptr_to_bytes(&j.push)
+	opts := oksl.Run_Options{spans = j.spans[:], textures = ([^]oksl.Channel_Image)(&j.maps)[:len(Pass_Map)], samplers = oksl.OPLAT_SAMPLERS[:]}
+	bands := (j.height + POST_ROWS - 1) / POST_ROWS
+	for {
+		band := lane_take(&pl.next[k], bands) or_break
 		y := band * POST_ROWS
 		h := min(POST_ROWS, j.height - y)
-		program, push := &j.x.pipeline.fragment.program, mem.ptr_to_bytes(&j.push)
-		opts := oksl.Run_Options{spans = j.spans[:], textures = ([^]oksl.Channel_Image)(&j.maps)[:len(Pass_Map)], samplers = oksl.OPLAT_SAMPLERS[:]}
 		if j.pixels == nil {
-			opts.y, opts.w, opts.h = y, j.width, h
+			opts.y, opts.w, opts.h, opts.region_targets = y, j.width, h, false
 			oksl.run_targets(program, push, j.width, j.height, j.targets, &w.vm, opts)
-			return
+			continue
 		}
 		table_grow_non_zero(&w.band, j.width * STAGE_ROWS)
 		for r0 := y; r0 < y + h; r0 += STAGE_ROWS {
@@ -111,7 +138,7 @@ post_bands :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, blo
 			oksl.run_targets(program, push, j.width, j.height, light[:], &w.vm, opts)
 			post_pixels(w.band[:n], j.pixels[r0 * j.width * 4:][:n * 4])
 		}
-	})
+	}
 }
 
 // Pixels (RGBA8, premultiplied) from a post pass's light (sRGB-encoded,

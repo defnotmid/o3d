@@ -44,7 +44,7 @@ parity_check :: proc(g: ^GPU, c: Parity_Case, gpu_light: ^[][4]f32 = nil, cpu_li
 	}
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)
-	cpu_px = parity.clone_pixels(o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, c.width, c.height, nil, &a.textures))
+	cpu_px = parity.clone_pixels(o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, c.width, c.height, &a.textures))
 	if cpu_light != nil {
 		cpu_light^ = slice.clone(sw.frame[:c.width * c.height])
 	}
@@ -98,7 +98,7 @@ depth_image_check :: proc(g: ^GPU) -> (err: string) {
 		}
 		sw: o3d.Software
 		defer o3d.software_destroy(&sw)
-		o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, int(w), int(h), nil, &a.textures)
+		o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, int(w), int(h), &a.textures)
 		want := make([]f16, w * h * 4, context.temp_allocator)
 		o3d.software_depth_image(&sw, FAR, want)
 		if cerr := parity.check_depth_image_buffers(name, w, h, want, got); cerr != "" {
@@ -367,7 +367,7 @@ depth_check :: proc(g: ^GPU) -> (err: string) {
 		}
 		sw: o3d.Software
 		defer o3d.software_destroy(&sw)
-		o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, int(w), int(h), nil, &a.textures)
+		o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, int(w), int(h), &a.textures)
 		cpu_depth := o3d.software_depth(&sw)
 		if cerr := parity.check_depth_buffers(name, cpu_depth, gpu_depth); cerr != "" {
 			return cerr

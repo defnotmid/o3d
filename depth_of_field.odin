@@ -64,30 +64,41 @@ focus_chain :: proc "contextless" (width, height: int, f: Focus, camera: Camera,
 // The frame's pixels from its light (`frame`: `s.frame`, or that blurred
 // along its motion) and depth (`s.depth_map`), blurred by `f`, the bloom
 // added, tone mapped and encoded: post.frag's focus passes, as the GPU's.
+// Lane code: every lane calls it with the same arguments, and the pixels
+// are whole when it returns.
 @(private)
-depth_of_field :: proc(s: ^Software, frame: [][4]f32, f: Focus, camera: Camera, tone_mapping: Tone_Mapping, tone_exposure: f32, bloom: Bloom_Output, pool: ^work.Pool) {
+depth_of_field :: proc(s: ^Software, frame: [][4]f32, f: Focus, camera: Camera, tone_mapping: Tone_Mapping, tone_exposure: f32, bloom: Bloom_Output) {
 	w, h := s.width, s.height
 	n := w * h
 	fc := focus_chain(w, h, f, camera, tone_mapping, tone_exposure, bloom.gain)
 	tiles_w, tiles_h, half_w, half_h := fc.tiles_w, fc.tiles_h, fc.half_w, fc.half_h
 	block := fc.block
 	t := &s.focus
-	table_grow_non_zero(&t.rows, tiles_w * h)
-	table_grow_non_zero(&t.tiles, tiles_w * tiles_h)
-	table_grow_non_zero(&t.near, tiles_w * tiles_h)
-	table_grow_non_zero(&t.half, half_w * half_h)
-	table_grow_non_zero(&t.half_keys, half_w * half_h)
+	p, pl := &s.programs, &s.post
+	if lane, _ := work.lane_here(); lane == 0 {
+		table_grow_non_zero(&t.rows, tiles_w * h)
+		table_grow_non_zero(&t.tiles, tiles_w * tiles_h)
+		table_grow_non_zero(&t.near, tiles_w * tiles_h)
+		table_grow_non_zero(&t.half, half_w * half_h)
+		table_grow_non_zero(&t.half_keys, half_w * half_h)
+		post_begin(pl, p, {.Focus_Rows, .Focus_Tiles, .Focus_Near, .Focus_Half, .Focus_Gather})
+	}
+	work.lane_sync()
 	light := oksl.channel_image(frame[:n], w, h)
 	depth := oksl.channel_image(s.depth_map[:n], w, h)
-	p, sc := &s.programs, &s.post_workers
 	rows := [1][][4]f32{t.rows[:]}
-	post_run(p, sc, .Focus_Rows, &block, #partial {.Depth = depth}, rows[:], tiles_w, h, pool)
+	post_run(pl, 0, p, .Focus_Rows, &block, #partial {.Depth = depth}, rows[:], tiles_w, h)
+	work.lane_sync()
 	tiles := [1][][4]f32{t.tiles[:]}
-	post_run(p, sc, .Focus_Tiles, &block, #partial {.Tiles = oksl.channel_image(t.rows[:], tiles_w, h)}, tiles[:], tiles_w, tiles_h, pool)
+	post_run(pl, 1, p, .Focus_Tiles, &block, #partial {.Tiles = oksl.channel_image(t.rows[:], tiles_w, h)}, tiles[:], tiles_w, tiles_h)
+	work.lane_sync()
+	// The halves read only the frame, so they follow the near tiles with no
+	// sync point between; the gather reads both.
 	near_tiles := [1][][4]f32{t.near[:]}
-	post_run(p, sc, .Focus_Near, &block, #partial {.Tiles = oksl.channel_image(t.tiles[:], tiles_w, tiles_h)}, near_tiles[:], tiles_w, tiles_h, pool)
+	post_run(pl, 2, p, .Focus_Near, &block, #partial {.Tiles = oksl.channel_image(t.tiles[:], tiles_w, tiles_h)}, near_tiles[:], tiles_w, tiles_h)
 	halves := [2][][4]f32{t.half[:], t.half_keys[:]}
-	post_run(p, sc, .Focus_Half, &block, #partial {.Light = light, .Depth = depth}, halves[:], half_w, half_h, pool)
+	post_run(pl, 3, p, .Focus_Half, &block, #partial {.Light = light, .Depth = depth}, halves[:], half_w, half_h)
+	work.lane_sync()
 	maps := #partial Post_Images {
 		.Light     = light,
 		.Bloom     = oksl.channel_image(bloom.glow, bloom.width, bloom.height),
@@ -96,5 +107,6 @@ depth_of_field :: proc(s: ^Software, frame: [][4]f32, f: Focus, camera: Camera, 
 		.Half      = oksl.channel_image(t.half[:], half_w, half_h),
 		.Half_Keys = oksl.channel_image(t.half_keys[:], half_w, half_h),
 	}
-	post_run_pixels(p, sc, .Focus_Gather, &block, maps, s.pixels, w, h, pool)
+	post_run_pixels(pl, 4, p, .Focus_Gather, &block, maps, s.pixels, w, h)
+	work.lane_sync()
 }

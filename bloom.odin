@@ -122,15 +122,25 @@ bloom_steps :: proc "contextless" (c: Bloom_Chain, width, height: int, out: ^[BL
 }
 
 // The chain over `frame` (`width x height` light): post.frag's bloom passes,
-// as the GPU's `record_bloom`. A stopped job (oplat's work.stopped()) leaves
-// its levels partly written.
-bloom_run :: proc(t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, height: int, programs: ^Programs, workers: ^[dynamic]Post_Worker, pool: ^work.Pool) -> Bloom_Output {
+// as the GPU's `record_bloom`. Lane code: every lane calls it with the same
+// arguments, and its glow is whole when it returns. Stopped lanes (oplat's
+// work.stopped()) leave its levels partly written.
+@(private)
+bloom_run :: proc(pl: ^Post_Lanes, t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, height: int, programs: ^Programs) -> Bloom_Output {
 	steps: [BLOOM_MAX_LEVELS + 2]Bloom_Step
 	n := bloom_steps(c, width, height, &steps)
+	if lane, _ := work.lane_here(); lane == 0 {
+		passes: [BLOOM_MAX_LEVELS + 2]Pass
+		for &s, k in steps[:n] {
+			table_grow_non_zero(&t.across if s.dst == -1 else &t.levels[s.dst], s.width * s.height)
+			passes[k] = s.pass
+		}
+		post_begin(pl, programs, passes[:n])
+	}
+	work.lane_sync()
 	last_w, last_h := 0, 0
-	for &s in steps[:n] {
-		dst_buf: ^[dynamic][4]f32 = &t.across if s.dst == -1 else &t.levels[s.dst]
-		table_grow_non_zero(dst_buf, s.width * s.height)
+	for &s, k in steps[:n] {
+		dst_buf := t.across[:] if s.dst == -1 else t.levels[s.dst][:]
 		out := [1][][4]f32{dst_buf[:s.width * s.height]}
 		maps: Post_Images
 		if s.pass == .Bloom_Bright {
@@ -143,7 +153,9 @@ bloom_run :: proc(t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, heig
 			src_buf := t.across[:] if s.src == -1 else t.levels[s.src][:]
 			maps[.Bloom] = oksl.channel_image(src_buf[:prev_w * prev_h], prev_w, prev_h)
 		}
-		post_run(programs, workers, s.pass, &s.block, maps, out[:], s.width, s.height, pool)
+		post_run(pl, k, programs, s.pass, &s.block, maps, out[:], s.width, s.height)
+		// The next step reads this one's level.
+		work.lane_sync()
 		last_w, last_h = s.width, s.height
 	}
 	return {t.levels[c.levels - 1][:last_w * last_h], last_w, last_h, c.gain}

@@ -188,6 +188,12 @@ Retired :: struct {
 // `shader_formats`, has returned. Before `destroy(g)`, destroy every Job and
 // Motion_Tables made against `g`, and submit or destroy every recorder o3d
 // recorded into.
+//
+// A lost device (oplat's `gpu.lost`: the GPU faulted or hung, or the driver
+// lost it): `init`, `prepare`, `render`, the `record` procs and the reads
+// return `.Device` from then on, before any other check, recording
+// nothing, and `target` and `depth_image_target` return 0; destroy the
+// Jobs, Motion_Tables and `g`, then the device.
 GPU :: struct {
 	device:       ^gpu.Device,
 	owned_device: gpu.Device,
@@ -271,6 +277,9 @@ init :: proc(g: ^GPU, device: ^gpu.Device = nil, debug := false) -> (err: o3d.Er
 		}
 		g.device = &g.owned_device
 		g.owns_device = true
+	}
+	if gpu.lost(g.device) {
+		return .Device
 	}
 	if gpu.recorder_init(g.device, &g.upload_rec) != .None ||
 	   gpu.recorder_init(g.device, &g.readback_rec) != .None ||
@@ -661,9 +670,13 @@ sweep_retired :: proc(g: ^GPU) {
 	}
 }
 
-// Creates a single-sampled RGBA8 texture usable as `render()` output destination.
+// Creates a single-sampled RGBA8 texture usable as `render()` output destination
+// (0 if it can't, or the device is lost).
 target :: proc(g: ^GPU, width, height: u32) -> gpu.Texture {
 	recorders_resolve(g)
+	if g.device == nil || gpu.lost(g.device) {
+		return 0
+	}
 	t, err := gpu.texture_create(g.device, {
 		width  = width,
 		height = height,
@@ -677,13 +690,20 @@ target :: proc(g: ^GPU, width, height: u32) -> gpu.Texture {
 	// to destroy whenever its own uses allow, even before any.
 	gpu.texture_init(upload_begin(g), t)
 	upload_submit(g, &g.use)
-	gpu.wait(g.device, g.upload_rec.point)
+	if !gpu.wait(g.device, g.upload_rec.point) {
+		// The device is lost: its init never ran.
+		gpu.texture_destroy(g.device, t)
+		return 0
+	}
 	return t
 }
 
 // Creates a single-sampled RGBA16F texture for `record_depth_into()`.
 depth_image_target :: proc(g: ^GPU, width, height: u32) -> gpu.Texture {
 	recorders_resolve(g)
+	if g.device == nil || gpu.lost(g.device) {
+		return 0
+	}
 	t, err := gpu.texture_create(g.device, {
 		width  = width,
 		height = height,
@@ -697,7 +717,11 @@ depth_image_target :: proc(g: ^GPU, width, height: u32) -> gpu.Texture {
 	// to destroy whenever its own uses allow, even before any.
 	gpu.texture_init(upload_begin(g), t)
 	upload_submit(g, &g.use)
-	gpu.wait(g.device, g.upload_rec.point)
+	if !gpu.wait(g.device, g.upload_rec.point) {
+		// The device is lost: its init never ran.
+		gpu.texture_destroy(g.device, t)
+		return 0
+	}
 	return t
 }
 
@@ -1098,12 +1122,18 @@ depth :: proc "contextless" (g: ^GPU) -> gpu.Texture {
 // Downloads `width x height` top-left pixels as premultiplied RGBA8 bytes.
 read :: proc(g: ^GPU, tex: gpu.Texture, width, height: u32, allocator := context.allocator) -> (pixels: []u8, err: o3d.Error) {
 	recorders_resolve(g)
+	if device_lost(g) {
+		return nil, .Device
+	}
 	return download(g, tex, width, height, 4, allocator)
 }
 
 // Downloads a depth map's `width x height` top-left f32 values.
 read_depth :: proc(g: ^GPU, tex: gpu.Texture, width, height: u32, allocator := context.allocator) -> (depths: []f32, err: o3d.Error) {
 	recorders_resolve(g)
+	if device_lost(g) {
+		return nil, .Device
+	}
 	if tex == 0 {
 		return nil, .Not_Prepared
 	}
@@ -1114,6 +1144,9 @@ read_depth :: proc(g: ^GPU, tex: gpu.Texture, width, height: u32, allocator := c
 // Downloads a `record_depth_into` texture's `width x height * 4` f16 values.
 read_depth_image :: proc(g: ^GPU, tex: gpu.Texture, width, height: u32, allocator := context.allocator) -> (values: []f16, err: o3d.Error) {
 	recorders_resolve(g)
+	if device_lost(g) {
+		return nil, .Device
+	}
 	if tex == 0 {
 		return nil, .Not_Prepared
 	}
@@ -1126,6 +1159,9 @@ read_depth_image :: proc(g: ^GPU, tex: gpu.Texture, width, height: u32, allocato
 // Exposed for `tools/gpu_check -light` parity debugging.
 read_light :: proc(g: ^GPU, width, height: u32, allocator := context.allocator) -> (light: [][4]f32, err: o3d.Error) {
 	recorders_resolve(g)
+	if device_lost(g) {
+		return nil, .Device
+	}
 	if g.resolved == 0 || width == 0 || height == 0 || width > g.capacity.x || height > g.capacity.y {
 		return nil, .Not_Prepared
 	}
@@ -1137,6 +1173,12 @@ read_light :: proc(g: ^GPU, width, height: u32, allocator := context.allocator) 
 		light[i] = {f32(h[0]), f32(h[1]), f32(h[2]), f32(h[3])}
 	}
 	return light, nil
+}
+
+// Whether `g`'s device is lost (GPU's note): its entry points check first.
+@(private)
+device_lost :: proc(g: ^GPU) -> bool {
+	return g.device != nil && gpu.lost(g.device)
 }
 
 @(private)
@@ -1164,7 +1206,10 @@ download :: proc(g: ^GPU, tex: gpu.Texture, width, height: u32, bpp: u32, alloca
 	gpu.copy_texture_to_buffer(&g.readback_rec, tex, g.readback_gpu, {width = width, height = height})
 	gpu.barrier(&g.readback_rec, {.Copy}, {.Host})
 	point := gpu.submit(&g.readback_rec)
-	gpu.wait(g.device, point)
+	if !gpu.wait(g.device, point) {
+		// No limit was given, so the device is lost: the copy never ran.
+		return nil, .Device
+	}
 
 	out := make([]u8, total, allocator)
 	cpu := gpu.slab_cpu(g.device, g.readback_slab)

@@ -1,5 +1,6 @@
 package o3d_oplatgpu
 
+import "base:intrinsics"
 import "core:math"
 import "core:mem"
 import "core:slice"
@@ -122,7 +123,7 @@ expect_builtin_subset :: proc(t: ^testing.T, name: string) {
 	testing.expectf(t, rerr == nil, "%s: read: %v", name, rerr)
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)
-	cpu_px := parity.clone_pixels(o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, c.width, c.height, nil, &a.textures))
+	cpu_px := parity.clone_pixels(o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, c.width, c.height, &a.textures))
 	defer delete(cpu_px)
 	psnr := parity.psnr(cpu_px, gpu_px)
 	testing.expectf(t, psnr > PARITY_MIN_PSNR, "%s (builtin subset): PSNR %.1f dB", name, psnr)
@@ -693,7 +694,7 @@ test_motion_tile_resize :: proc(t: ^testing.T) {
 	defer delete(got)
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)
-	want := o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, c.width, c.height, nil, &a.textures)
+	want := o3d.software_render(&sw, &a.scene, &a.geos, &a.shaders, c.width, c.height, &a.textures)
 	testing.expectf(t, parity.psnr(want, got) > PARITY_MIN_PSNR, "resized motion tile PSNR %.1f dB", parity.psnr(want, got))
 }
 
@@ -792,7 +793,7 @@ test_external_unbound_bg_env :: proc(t: ^testing.T) {
 
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)
-	want := o3d.software_render(&sw, &a.scene, &a.geos, nil, int(W), int(H), nil, &a.textures)
+	want := o3d.software_render(&sw, &a.scene, &a.geos, nil, int(W), int(H), &a.textures)
 	testing.expectf(t, parity.psnr(want, got) > PARITY_MIN_PSNR, "unbound external background PSNR %.1f dB", parity.psnr(want, got))
 }
 
@@ -2428,4 +2429,74 @@ test_custom_materials_gpu :: proc(t: ^testing.T) {
 	testing.expect_value(t, record(&g, &j_nil, out_b, &rec), o3d.Error.None)
 	testing.expect_value(t, record(&g, &j_empty, out_b, &rec), o3d.Error.None)
 	gpu.wait(g.device, gpu.submit(&rec))
+}
+
+// A lost device (marked as oplat marks one): every entry point returns
+// .Device before any other check and records nothing, the targets return
+// 0, no recorder row is added per call, and the tables are destroyed
+// cleanly.
+@(test)
+test_lost_device_returns_device :: proc(t: ^testing.T) {
+	g: GPU
+	if !test_gpu(t, &g) {
+		return
+	}
+	defer end_gpu(t, &g)
+	geos: o3d.Geometries
+	defer o3d.geometries_destroy(&geos)
+	scene: o3d.Scene
+	defer o3d.scene_destroy(&scene)
+	o3d.scene_clear(&scene)
+	scene.camera = {position = {0, 1, 4}, fov = 50, near = 0.1, far = 100}
+	scene.depth = true
+	append(&scene.lights, o3d.Light{kind = .Hemisphere, color = {1, 1, 1}, ground = {0.3, 0.3, 0.3}, intensity = 1})
+	append(&scene.draws, o3d.Draw{o3d.box(&geos, 1, 1, 1), o3d.compose(), o3d.MATERIAL_DEFAULT})
+	W, H :: u32(32), u32(32)
+	out := target(&g, W, H)
+	img := depth_image_target(&g, W, H)
+	defer gpu.texture_destroy(g.device, out)
+	defer gpu.texture_destroy(g.device, img)
+	testing.expect(t, out != 0 && img != 0)
+	job: Job
+	defer job_destroy(&g, &job)
+	mt: Motion_Tables
+	defer motion_tables_destroy(&g, &mt)
+	rec: gpu.Recorder
+	testing.expect_value(t, gpu.recorder_init(g.device, &rec), gpu.Error.None)
+	defer gpu.recorder_destroy(&rec)
+	// A frame while the device is well, so the job is prepared and has its depth.
+	testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, W, H), o3d.Error.None)
+	gpu.begin(&rec)
+	testing.expect_value(t, record(&g, &job, out, &rec), o3d.Error.None)
+	gpu.wait(g.device, gpu.submit(&rec))
+	testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, W, H), o3d.Error.None)
+	recorders_resolve(&g)
+	rows := len(g.recorders)
+
+	when ODIN_OS == .Darwin {
+		intrinsics.atomic_store(&g.device.completed.lost, true)
+	} else {
+		intrinsics.atomic_store(&g.device.lost, true)
+	}
+	testing.expect(t, gpu.lost(g.device))
+	for _ in 0 ..< 3 {
+		testing.expect_value(t, record(&g, &job, out, &rec), o3d.Error.Device)
+		testing.expect_value(t, record_depth_into(&g, &job, img, 100, &rec), o3d.Error.Device)
+		testing.expect_value(t, record_motion_blur(&g, &mt, &rec, out, out, out, img, W, H, {max_blur = 4, depth_scale = 0.02}), o3d.Error.Device)
+		testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, W, H), o3d.Error.Device)
+		testing.expect_value(t, render(&g, &scene, &geos, nil, out, W, H), o3d.Error.Device)
+		_, rerr := read(&g, out, W, H)
+		testing.expect_value(t, rerr, o3d.Error.Device)
+		_, derr := read_depth_image(&g, img, W, H)
+		testing.expect_value(t, derr, o3d.Error.Device)
+		_, zerr := read_depth(&g, 0, W, H)
+		testing.expect_value(t, zerr, o3d.Error.Device)
+		_, lerr := read_light(&g, W, H)
+		testing.expect_value(t, lerr, o3d.Error.Device)
+		testing.expect_value(t, target(&g, W, H), gpu.Texture(0))
+		testing.expect_value(t, depth_image_target(&g, W, H), gpu.Texture(0))
+	}
+	testing.expect_value(t, len(g.recorders), rows)
+	other: GPU
+	testing.expect_value(t, init(&other, g.device), o3d.Error.Device)
 }

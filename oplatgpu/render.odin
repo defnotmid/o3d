@@ -280,6 +280,9 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 	recorders_resolve(g)
 	job.prepared = false
 	job.depth_ready = false
+	if device_lost(g) {
+		return .Device
+	}
 	if g.device == nil || width == 0 || height == 0 {
 		return .Not_Prepared
 	}
@@ -477,6 +480,9 @@ prepare :: proc(g: ^GPU, job: ^Job, scene: ^o3d.Scene, geos: ^o3d.Geometries, sh
 // or arguments are invalid. `rec` is under GPU's recorder rule.
 record :: proc(g: ^GPU, job: ^Job, out: gpu.Texture, rec: ^gpu.Recorder) -> o3d.Error {
 	recorders_resolve(g)
+	if device_lost(g) {
+		return .Device
+	}
 	return record_into(g, job, out, rec, external = true)
 }
 
@@ -590,7 +596,10 @@ render :: proc(g: ^GPU, scene: ^o3d.Scene, geos: ^o3d.Geometries, shaders: ^o3d.
 	use_note_point(&g.job.slabs[g.job.active_slab].use, point)
 	use_note_point(&g.job.use, point)
 	use_note_point(&g.use, point)
-	gpu.wait(g.device, point)
+	if !gpu.wait(g.device, point) {
+		// No limit was given, so the device is lost: the frame was not drawn.
+		return .Device
+	}
 	sweep_retired(g)
 	return nil
 }
@@ -608,7 +617,10 @@ job_depth :: proc "contextless" (job: ^Job) -> gpu.Texture {
 // GPU's recorder rule.
 record_depth_into :: proc(g: ^GPU, job: ^Job, target: gpu.Texture, far: f32, rec: ^gpu.Recorder) -> o3d.Error {
 	recorders_resolve(g)
-	if !job.depth_ready || job.depth_map == 0 || target == 0 || rec == nil {
+	if device_lost(g) {
+		return .Device
+	}
+	if g.device == nil || !job.depth_ready || job.depth_map == 0 || target == 0 || rec == nil {
 		return .Not_Prepared
 	}
 	use_note_rec(g, &job.use, recorder_track(g, rec))
@@ -676,6 +688,9 @@ tex_fits :: proc "contextless" (d: ^gpu.Device, tex: gpu.Texture, w, h: u32, for
 // before reading `out`; `out` is none of the inputs. `rec` is under GPU's recorder rule.
 record_motion_blur :: proc(g: ^GPU, t: ^Motion_Tables, rec: ^gpu.Recorder, color, velocity, nearness, out: gpu.Texture, width, height: u32, params: o3d.Motion_Blur) -> o3d.Error {
 	recorders_resolve(g)
+	if device_lost(g) {
+		return .Device
+	}
 	sweep_retired(g)
 	if g.device == nil || t == nil || rec == nil || width == 0 || height == 0 || out == color || out == velocity || out == nearness ||
 	   !tex_fits(g.device, color, width, height, LIGHT_FORMAT, {.Sampled}) ||

@@ -108,11 +108,11 @@ test_software_transparent :: proc(t: ^testing.T) {
 	testing.expectf(t, px[i] > 100 && px[i + 2] > 100 && px[i + 3] == 255, "%v", px[i:i + 4])
 }
 
-// Drawn on a pool, a frame is the same bytes as drawn on the caller: the
+// Drawn on lanes, a frame is the same bytes as drawn on the caller: the
 // chunks (a sphere of more than CHUNK_TRIS triangles makes several) and the
 // bands keep the drawing order, blending included.
 @(test)
-test_software_pool :: proc(t: ^testing.T) {
+test_software_lanes :: proc(t: ^testing.T) {
 	g: Geometries
 	defer geometries_destroy(&g)
 	scene: Scene
@@ -138,87 +138,137 @@ test_software_pool :: proc(t: ^testing.T) {
 	defer software_destroy(&alone)
 	defer software_destroy(&pooled)
 	want := software_render(&alone, &scene, &g, nil, W, H)
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 4))
-	defer work.pool_destroy(&pool)
-	for _ in 0 ..< 2 { // the second frame reuses the chunks' lists
-		got := software_render(&pooled, &scene, &g, nil, W, H, &pool)
-		differ := 0
+	differing :: proc(got, want: []u8) -> (differ: int) {
+		if len(got) != len(want) {
+			return max(len(got), len(want))
+		}
 		for i in 0 ..< len(want) {
 			differ += 1 if got[i] != want[i] else 0
 		}
-		testing.expectf(t, differ == 0, "%d bytes differ", differ)
+		return
 	}
-	// In a stopped job, with the pool and without, the frame ends at the stop
-	// (no band counts summed from chunks not transformed: the last frame's
-	// lists are still there) and returns nil; the next frame is the same
+	// One renderer on 2 lanes, then 4 (its per-lane tables grow), then as
+	// many as the machine has; each twice, the second frame reusing the
+	// chunks' lists.
+	for lanes in ([3]int{2, 4, work.default_threads() + 1}) {
+		for _ in 0 ..< 2 {
+			got := render_on_lanes(t, lanes, &pooled, &scene, &g, nil, W, H)
+			testing.expectf(t, differing(got, want) == 0, "%d bytes differ on %d lanes", differing(got, want), lanes)
+		}
+	}
+	// Stopped lanes, four and one: the frame ends at the stop (no band
+	// counts summed from chunks not transformed: the last frame's lists are
+	// still there) and every lane returns nil; the next frame is the same
 	// bytes again.
-	Render :: struct {
-		s:     ^Software,
-		scene: ^Scene,
-		g:     ^Geometries,
-		pool:  ^work.Pool,
-		got:   []u8,
-	}
-	for p in ([2]^work.Pool{&pool, nil}) {
-		r := Render{&pooled, &scene, &g, p, nil}
+	for lanes in ([2]int{4, 1}) {
 		refs := len(pooled.band_tris)
 		stop := true
-		job := work.Job {
-			procedure = proc(data: rawptr) {
-				r := (^Render)(data)
-				r.got = software_render(r.s, r.scene, r.g, nil, W, H, r.pool)
-			},
-			data      = &r,
-			stop      = &stop,
-		}
-		work.spawn(&pool, &job, .High)
-		work.join(&job)
-		testing.expectf(t, r.got == nil, "a stopped render returned %d bytes (pool %v)", len(r.got), p != nil)
-		testing.expectf(t, len(pooled.band_tris) == refs, "a stopped render listed %d band refs where the last frame had %d (pool %v)", len(pooled.band_tris), refs, p != nil)
-		got := software_render(&pooled, &scene, &g, nil, W, H, p)
-		differ := 0
-		for i in 0 ..< len(want) {
-			differ += 1 if got[i] != want[i] else 0
-		}
-		testing.expectf(t, differ == 0, "after a stopped render, %d bytes differ (pool %v)", differ, p != nil)
+		got := render_on_lanes(t, lanes, &pooled, &scene, &g, nil, W, H, stop = &stop)
+		testing.expectf(t, got == nil, "a stopped render returned %d bytes (%d lanes)", len(got), lanes)
+		testing.expectf(t, len(pooled.band_tris) == refs, "a stopped render listed %d band refs where the last frame had %d (%d lanes)", len(pooled.band_tris), refs, lanes)
+		got = render_on_lanes(t, lanes, &pooled, &scene, &g, nil, W, H)
+		testing.expectf(t, differing(got, want) == 0, "after a stopped render, %d bytes differ (%d lanes)", differing(got, want), lanes)
 	}
 }
 
-// parallel() may run inside spawned jobs on the pool it is given: each
-// completes without waiting behind other pool work.
+// software_render on `lanes` lanes (work.run_lanes), each lane calling it
+// with the same arguments: lane 0's frame, which every lane must return.
+render_on_lanes :: proc(t: ^testing.T, lanes: int, s: ^Software, scene: ^Scene, g: ^Geometries, shaders: ^Shaders, width, height: int, textures: ^Textures = nil, stop: ^bool = nil) -> []u8 {
+	Render :: struct {
+		s:             ^Software,
+		scene:         ^Scene,
+		g:             ^Geometries,
+		shaders:       ^Shaders,
+		textures:      ^Textures,
+		width, height: int,
+		got:           []u8,
+		others:        int, // atomic: lanes that returned another slice
+	}
+	r := Render{s = s, scene = scene, g = g, shaders = shaders, textures = textures, width = width, height = height}
+	work.run_lanes(lanes, proc(data: rawptr) {
+		r := (^Render)(data)
+		got := software_render(r.s, r.scene, r.g, r.shaders, r.width, r.height, r.textures)
+		lane, _ := work.lane_here()
+		if lane == 0 {
+			r.got = got
+		}
+		work.lane_sync()
+		if lane != 0 && (raw_data(got) != raw_data(r.got) || len(got) != len(r.got)) {
+			sync.atomic_add(&r.others, 1)
+		}
+	}, &r, stop)
+	testing.expect_value(t, sync.atomic_load(&r.others), 0)
+	return r.got
+}
+
+// lane_take shares every item of a phase among the lanes exactly once,
+// phase after phase; motion_blur on lanes is the same bytes as alone.
 @(test)
-test_parallel_in_pool_tasks :: proc(t: ^testing.T) {
-	THREADS :: 2
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, THREADS))
-	defer work.pool_destroy(&pool)
-	Outer :: struct {
-		pool:      ^work.Pool,
-		sum, done: int, // atomic
+test_phases_on_lanes :: proc(t: ^testing.T) {
+	LANES :: 4
+	COUNT :: 1000
+	PHASES :: 3
+	Sum :: struct {
+		next:  [PHASES]int, // atomic
+		seen:  [COUNT]int, // atomic
+		lanes: [LANES]int, // atomic: items each lane took
 	}
-	o := Outer{pool = &pool}
-	outer :: proc(data: rawptr) {
-		o := (^Outer)(data)
-		parallel(o.pool, 64, o, proc(data: rawptr, i, _: int) {
-			sync.atomic_add(&(^Outer)(data).sum, i)
-		})
-		sync.atomic_add(&o.done, 1)
+	sum := new(Sum)
+	defer free(sum)
+	work.run_lanes(LANES, proc(data: rawptr) {
+		sum := (^Sum)(data)
+		lane, _ := work.lane_here()
+		for k in 0 ..< PHASES {
+			for {
+				i := lane_take(&sum.next[k], COUNT) or_break
+				sync.atomic_add(&sum.seen[i], 1)
+				sync.atomic_add(&sum.lanes[lane], 1)
+			}
+			work.lane_sync()
+		}
+	}, sum)
+	total := 0
+	for n in sum.lanes {
+		total += n
 	}
-	jobs: [THREADS]work.Job
-	for &job in jobs {
-		job = {procedure = outer, data = &o}
-		work.spawn(&pool, &job, .High)
+	testing.expect_value(t, total, PHASES * COUNT)
+	for n, i in sum.seen {
+		if n != PHASES {
+			testing.expectf(t, false, "item %d ran %d times in %d phases", i, n, PHASES)
+			break
+		}
 	}
-	for &job in jobs {
-		work.join(&job)
+
+	W, H :: 96, 64
+	Blur :: struct {
+		tables:   Motion_Tables,
+		color:    [W * H][4]f32,
+		velocity: [W * H][2]f32,
+		nearness: [W * H]f32,
+		out:      [W * H][4]f32,
 	}
-	testing.expect_value(t, sync.atomic_load(&o.done), THREADS)
-	testing.expect_value(t, sync.atomic_load(&o.sum), THREADS * (63 * 64 / 2))
+	blurs := make([]Blur, 2)
+	defer delete(blurs)
+	for &b in blurs {
+		for i in 0 ..< W * H {
+			x, y := i % W, i / W
+			b.color[i] = {f32(x % 7) / 7, f32(y % 5) / 5, f32((x + y) % 3) / 3, 1}
+			b.velocity[i] = {6 if y > H / 2 else 0, 0}
+			b.nearness[i] = -1 if x > W / 2 else -2
+		}
+	}
+	defer for &b in blurs {
+		motion_tables_destroy(&b.tables)
+	}
+	blur :: proc(data: rawptr) {
+		b := (^Blur)(data)
+		motion_blur(&b.tables, b.color[:], b.velocity[:], b.nearness[:], W, H, {max_blur = 10, depth_scale = 1}, b.out[:])
+	}
+	blur(&blurs[0])
+	work.run_lanes(LANES, blur, &blurs[1])
+	testing.expect(t, blurs[0].out == blurs[1].out, "motion_blur on lanes differs from alone")
 }
 
-// draw_order keeps the draws that can be seen: with geometry, their bounding
-// sphere (scaled with the draw) reaching into the view.
 @(test)
 test_draw_order_culls :: proc(t: ^testing.T) {
 	g: Geometries
@@ -493,17 +543,14 @@ test_software_shader_material :: proc(t: ^testing.T) {
 	c := at(px, W / 2, W / 2)
 	testing.expectf(t, c[3] == 255 && c[1] > 200 && c[0] < 140, "centre %v", c)
 	testing.expect_value(t, at(px, 2, 2), [4]u8{0, 0, 0, 0})
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 4))
-	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
-	got := software_render(&pooled, &scene, &g, &shaders, W, W, &pool)
+	got := render_on_lanes(t, 4, &pooled, &scene, &g, &shaders, W, W)
 	differ := 0
 	for i in 0 ..< len(px) {
 		differ += 1 if got[i] != px[i] else 0
 	}
-	testing.expectf(t, differ == 0, "%d bytes differ on a pool", differ)
+	testing.expectf(t, differ == 0, "%d bytes differ on 4 lanes", differ)
 }
 
 // A long box above two floors, seen from straight above and lit at a tilt
@@ -543,17 +590,14 @@ test_software_shadow :: proc(t: ^testing.T) {
 	edge := luma(px, LEFT, 32)
 	testing.expectf(t, edge > shadowed && edge < open, "edge %d between %d and %d", edge, shadowed, open)
 
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 4))
-	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
-	got := software_render(&pooled, &scene, &g, nil, W, W, &pool)
+	got := render_on_lanes(t, 4, &pooled, &scene, &g, nil, W, W)
 	differ := 0
 	for i in 0 ..< len(px) {
 		differ += 1 if got[i] != px[i] else 0
 	}
-	testing.expectf(t, differ == 0, "%d bytes differ on a pool", differ)
+	testing.expectf(t, differ == 0, "%d bytes differ on 4 lanes", differ)
 }
 
 // Textures build a full mipmap chain in one shared array: level 0 keeps the
@@ -609,9 +653,9 @@ test_external_texture_software :: proc(t: ^testing.T) {
 	alone, mapped: Software
 	defer software_destroy(&alone)
 	defer software_destroy(&mapped)
-	want := software_render(&alone, &scene, &g, nil, W, W, nil, &textures)
+	want := software_render(&alone, &scene, &g, nil, W, W, &textures)
 	scene.draws.material[0].color_map = ext
-	got := software_render(&mapped, &scene, &g, nil, W, W, nil, &textures)
+	got := software_render(&mapped, &scene, &g, nil, W, W, &textures)
 	differ := 0
 	for i in 0 ..< len(want) {
 		differ += 1 if got[i] != want[i] else 0
@@ -672,7 +716,7 @@ test_software_textures :: proc(t: ^testing.T) {
 	W :: 96
 	s: Software
 	defer software_destroy(&s)
-	px := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px := software_render(&s, &scene, &g, nil, W, W, &textures)
 	at :: proc(px: []u8, x, y: int) -> [4]u8 {
 		i := (y * W + x) * 4
 		return {px[i], px[i + 1], px[i + 2], px[i + 3]}
@@ -688,17 +732,14 @@ test_software_textures :: proc(t: ^testing.T) {
 	testing.expectf(t, bot_left[1] > bot_left[0] * 2, "bot_left green: %v", bot_left)
 	testing.expectf(t, bot_right[2] > 200, "bot_right blue emissive: %v", bot_right)
 
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 4))
-	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
-	got := software_render(&pooled, &scene, &g, nil, W, W, &pool, &textures)
+	got := render_on_lanes(t, 4, &pooled, &scene, &g, nil, W, W, &textures)
 	differ := 0
 	for i in 0 ..< len(px) {
 		differ += 1 if got[i] != px[i] else 0
 	}
-	testing.expectf(t, differ == 0, "%d bytes differ on a pool", differ)
+	testing.expectf(t, differ == 0, "%d bytes differ on 4 lanes", differ)
 }
 
 // Equirectangular environment lighting and background: with no lights at all,
@@ -763,7 +804,7 @@ test_software_environment :: proc(t: ^testing.T) {
 
 	// 1. Without environment or lights, the metal sphere is completely black.
 	append(&scene.draws, Draw{sphere(&g, 1, 32, 16), compose(), mirror})
-	px_dark := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_dark := software_render(&s, &scene, &g, nil, W, W, &textures)
 	testing.expect_value(t, at(px_dark, W / 2, W / 2), [4]u8{0, 0, 0, 255})
 
 	// 2. With scene.environment and scene.background, mirror metal reflects the
@@ -771,7 +812,7 @@ test_software_environment :: proc(t: ^testing.T) {
 	// is opaque.
 	scene.environment = env_id
 	scene.background = env_id
-	px_mirror := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_mirror := software_render(&s, &scene, &g, nil, W, W, &textures)
 	center_mirror := at(px_mirror, W / 2, W / 2)
 	top_mirror := at(px_mirror, W / 2, W / 2 - 14)
 	bot_mirror := at(px_mirror, W / 2, W / 2 + 14)
@@ -783,29 +824,26 @@ test_software_environment :: proc(t: ^testing.T) {
 
 	// 3. Rough metal blurs the sun highlight so the peak center brightness is lower.
 	scene.draws.material[0] = rough_metal
-	px_rough := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_rough := software_render(&s, &scene, &g, nil, W, W, &textures)
 	center_rough := at(px_rough, W / 2, W / 2)
 	testing.expectf(t, center_rough[0] > 80 && center_rough[0] < center_mirror[0] - 20, "rough metal softer than mirror: rough=%v mirror=%v", center_rough, center_mirror)
 
 	// 4. Matte dielectric sphere is lit by diffuse irradiance (sky on top, ground on bottom).
 	scene.draws.material[0] = matte
-	px_matte := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_matte := software_render(&s, &scene, &g, nil, W, W, &textures)
 	top_matte := at(px_matte, W / 2, W / 2 - 16)
 	bot_matte := at(px_matte, W / 2, W / 2 + 16)
 	testing.expectf(t, top_matte[2] > bot_matte[2] && bot_matte[0] > top_matte[0] - 15, "matte irradiance top=%v bot=%v", top_matte, bot_matte)
 
-	// 5. Pool renders byte-identical pixels.
-	pool: work.Pool
-	testing.expect(t, work.pool_init(&pool, 4))
-	defer work.pool_destroy(&pool)
+	// 5. Four lanes render byte-identical pixels.
 	pooled: Software
 	defer software_destroy(&pooled)
-	got := software_render(&pooled, &scene, &g, nil, W, W, &pool, &textures)
+	got := render_on_lanes(t, 4, &pooled, &scene, &g, nil, W, W, &textures)
 	differ := 0
 	for i in 0 ..< len(px_matte) {
 		differ += 1 if got[i] != px_matte[i] else 0
 	}
-	testing.expectf(t, differ == 0, "%d bytes differ on a pool", differ)
+	testing.expectf(t, differ == 0, "%d bytes differ on 4 lanes", differ)
 }
 
 
@@ -866,7 +904,7 @@ test_environment_prefilter :: proc(t: ^testing.T) {
 		s: Software
 		defer software_destroy(&s)
 		count, texels, generation := len(textures.list), len(textures.texels), textures.generation
-		software_render(&s, &scene, &g, nil, 32, 32, nil, &textures)
+		software_render(&s, &scene, &g, nil, 32, 32, &textures)
 		testing.expect_value(t, len(textures.list), count)
 		testing.expect_value(t, len(textures.texels), texels)
 		testing.expect_value(t, textures.generation, generation)
@@ -887,7 +925,7 @@ test_environment_prefilter :: proc(t: ^testing.T) {
 	texels, count := len(textures.texels), len(textures.list)
 	s: Software
 	defer software_destroy(&s)
-	_ = software_render(&s, &scene, &g, nil, 32, 32, nil, &textures)
+	_ = software_render(&s, &scene, &g, nil, 32, 32, &textures)
 	testing.expect(t, len(textures.texels) == texels && len(textures.list) == count, "a render after prefiltering derives nothing")
 }
 
@@ -955,7 +993,7 @@ test_bloom_software :: proc(t: ^testing.T) {
 	render :: proc(scene: ^Scene, g: ^Geometries, textures: ^Textures, shaders: ^Shaders, out: []u8) {
 		s: Software
 		defer software_destroy(&s)
-		copy(out, software_render(&s, scene, g, shaders, W, H, nil, textures))
+		copy(out, software_render(&s, scene, g, shaders, W, H, textures))
 	}
 	plain := make([]u8, W * H * 4)
 	defer delete(plain)
@@ -1040,7 +1078,7 @@ test_alpha_mask_ao_and_uv_transform :: proc(t: ^testing.T) {
 	append(&scene.draws, Draw{plane(&g, 2, 2), compose({0, 0, 0}), cutout})
 
 	W :: 64
-	px := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px := software_render(&s, &scene, &g, nil, W, W, &textures)
 	// Left side of cutout (x = 22, y = 32): discarded in both passes -> floor is directly lit by directional light!
 	// Right side of cutout (x = 42, y = 32): opaque red cutout.
 	left_px := px[(32 * W + 22) * 4:][:4]
@@ -1051,7 +1089,7 @@ test_alpha_mask_ao_and_uv_transform :: proc(t: ^testing.T) {
 	// Now view the floor directly (move cutout toward light so it only casts shadow on right half of floor):
 	scene.draws.model[1] = compose({0, 0, 2.5}) // behind camera's near or between light and floor
 	scene.camera.position = {0, 0, 1.5}
-	px_sh := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_sh := software_render(&s, &scene, &g, nil, W, W, &textures)
 	floor_left := px_sh[(32 * W + 20) * 4]
 	floor_right := px_sh[(32 * W + 44) * 4]
 	testing.expectf(t, floor_left > floor_right + 60, "cut-out shadow: left floor (%d) unshadowed, right floor (%d) shadowed", floor_left, floor_right)
@@ -1087,20 +1125,20 @@ test_alpha_mask_ao_and_uv_transform :: proc(t: ^testing.T) {
 	ao_mat.ao_map_intensity = 1.0
 	ao_mat.ao_transform = {scale = {1, 1}, tex_coord = 1}
 	append(&scene.draws, Draw{quad_id, compose(), ao_mat})
-	px_ao := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_ao := software_render(&s, &scene, &g, nil, W, W, &textures)
 	testing.expectf(t, px_ao[(32 * W + 20) * 4] < 10 && px_ao[(32 * W + 44) * 4] > 200, "AO on UV1 occludes left ambient (%d) and keeps right (%d)", px_ao[(32 * W + 20) * 4], px_ao[(32 * W + 44) * 4])
 
 	// With direct light only (no ambient), AO map does not darken the left half.
 	clear(&scene.lights)
 	append(&scene.lights, Light{kind = .Directional, color = {1, 1, 1}, intensity = 2.5, position = {0, 0, 5}})
-	px_dir := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_dir := software_render(&s, &scene, &g, nil, W, W, &textures)
 	testing.expectf(t, abs(int(px_dir[(32 * W + 20) * 4]) - int(px_dir[(32 * W + 44) * 4])) <= 2, "AO does not occlude direct light")
 
 	// Shifting UV1 by offset = {0.5, 0} swaps the two halves under ambient light.
 	clear(&scene.lights)
 	append(&scene.lights, Light{kind = .Ambient, color = {1, 1, 1}, intensity = 2.0})
 	scene.draws.material[0].ao_transform.offset = {0.5, 0}
-	px_shift := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px_shift := software_render(&s, &scene, &g, nil, W, W, &textures)
 	testing.expectf(t, px_shift[(32 * W + 20) * 4] > 200 && px_shift[(32 * W + 44) * 4] < 10, "KHR_texture_transform offset={0.5,0} swaps AO halves")
 }
 
@@ -1598,7 +1636,7 @@ test_shader_maps :: proc(t: ^testing.T) {
 		m.params = scene_pack_params(&scene, &shaders, id, {"fetch", {fetch}})
 		append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, 0}), m})
 		s: Software
-		out := software_render(&s, &scene, &g, &shaders, 8, 8, nil, &textures)
+		out := software_render(&s, &scene, &g, &shaders, 8, 8, &textures)
 		// `other` has no texture: white.
 		testing.expectf(t, out[(4 * 8 + 4) * 4] == 255 && out[(4 * 8 + 4) * 4 + 1] < 8, "fetch %v: the top-left texel (red), got %v", fetch, out[(4 * 8 + 4) * 4:][:4])
 		software_destroy(&s)
@@ -1626,7 +1664,7 @@ test_alpha_map_blends :: proc(t: ^testing.T) {
 	append(&scene.draws, Draw{plane(&g, 4, 4), compose({0, 0, 0}), front})
 	s: Software
 	defer software_destroy(&s)
-	px := software_render(&s, &scene, &g, nil, 8, 8, nil, &textures)
+	px := software_render(&s, &scene, &g, nil, 8, 8, &textures)
 	c := px[(4 * 8 + 4) * 4:][:4]
 	testing.expectf(t, c[0] > 240 && c[1] < 16 && c[2] < 16, "the red plane behind shows through: %v", c)
 }
@@ -1970,7 +2008,7 @@ test_additive_over_background :: proc(t: ^testing.T) {
 		m.color, m.flags = {200.0 / 255, 200.0 / 255, 200.0 / 255}, {.Additive}
 		rows := [2]Particle{{position = {0, 0, 0}, size = 3, color = 1}, {position = {0, 0, 0.1}, size = 3, color = 1}}
 		append(&scene.draws, Draw{scene_particles(&scene, rows[:n]), compose({0, 0, 0}), m})
-		px := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+		px := software_render(&s, &scene, &g, nil, W, W, &textures)
 		i := (W / 2 * W + W / 2) * 4
 		c := [4]u8{px[i], px[i + 1], px[i + 2], px[i + 3]}
 		want := added(sky_px, {200, 200, 200}, n)
@@ -2013,7 +2051,7 @@ test_additive_mesh :: proc(t: ^testing.T) {
 	W :: 32
 	s: Software
 	defer software_destroy(&s)
-	px := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+	px := software_render(&s, &scene, &g, nil, W, W, &textures)
 	at :: proc(px: []u8, x, y: int) -> [4]u8 {
 		i := (y * W + x) * 4
 		return {px[i], px[i + 1], px[i + 2], px[i + 3]}
@@ -2227,7 +2265,7 @@ test_triplanar :: proc(t: ^testing.T) {
 		m := MATERIAL_DEFAULT
 		m.flags, m.color_map, m.projection = {.Basic}, tex, projection
 		append(&scene.draws, Draw{quad, compose({x, 0, 0}), m})
-		px := software_render(s, scene, g, nil, W, W, nil, textures)
+		px := software_render(s, scene, g, nil, W, W, textures)
 		out := make([]u8, len(px), context.temp_allocator)
 		copy(out, px)
 		return out
@@ -2489,7 +2527,7 @@ test_premultiplied_color_map :: proc(t: ^testing.T) {
 		append(&scene.draws, Draw{plane(&g, 1.2, 1.2), compose({0, 0, 0}), m})
 		s: Software
 		defer software_destroy(&s)
-		px := software_render(&s, &scene, &g, nil, W, W, nil, &textures)
+		px := software_render(&s, &scene, &g, nil, W, W, &textures)
 		frames[k] = make([]u8, len(px), context.temp_allocator)
 		copy(frames[k], px)
 	}
@@ -2533,7 +2571,7 @@ test_software_external :: proc(t: ^testing.T) {
 		m := MATERIAL_DEFAULT
 		m.flags, m.color_map = {.Basic, .Transparent}, id
 		append(&scene.draws, Draw{plane(g, 1.2, 1.2), compose({0, 0, 0}, {0, 0.3, 0}), m})
-		out := software_render(s, &scene, g, nil, W, W, nil, textures)
+		out := software_render(s, &scene, g, nil, W, W, textures)
 		frame := make([]u8, len(out), context.temp_allocator)
 		copy(frame, out)
 		return frame
@@ -3056,7 +3094,7 @@ test_depth_of_field :: proc(t: ^testing.T) {
 		scene.camera = {position = {0, 0, 0}, target = {0, 0, -1}, fov = 50, near = 0.1, far = 100, f_stop = f_stop, focus = 2}
 		append(&scene.draws, Draw{plane(g, 40, 40), compose({0, 0, -20}), far})
 		append(&scene.draws, Draw{plane(g, 0.6, 0.6), compose({0, 0, -2}), near})
-		return slice.clone(software_render(s, scene, g, nil, W, H, nil, textures), context.temp_allocator)
+		return slice.clone(software_render(s, scene, g, nil, W, H, textures), context.temp_allocator)
 	}
 	contrast :: proc(px: []u8, y: int) -> (sum: int) {
 		for x in 0 ..< W - 1 {
@@ -3327,7 +3365,7 @@ test_basic_ignores_shadows :: proc(t: ^testing.T) {
 		append(&scene.draws, Draw{box(&g, 1, 1, 1), compose({}, {0.3, 0.5, 0}), m})
 		sw: Software
 		defer software_destroy(&sw)
-		return slice.clone(software_render(&sw, &scene, &g, nil, 64, 64, nil, &textures), context.temp_allocator)
+		return slice.clone(software_render(&sw, &scene, &g, nil, 64, 64, &textures), context.temp_allocator)
 	}
 	testing.expect(t, slice.equal(render({.Basic}), render({.Basic, .Receive_Shadow, .Cast_Shadow})))
 }
@@ -3358,7 +3396,7 @@ test_two_sided :: proc(t: ^testing.T) {
 		append(&scene.draws, Draw{id, compose({}, rotation, scale), m})
 		sw: Software
 		defer software_destroy(&sw)
-		return slice.clone(software_render(&sw, &scene, &g, nil, SIZE, SIZE, nil, &textures), context.temp_allocator)
+		return slice.clone(software_render(&sw, &scene, &g, nil, SIZE, SIZE, &textures), context.temp_allocator)
 	}
 	centre :: proc(p: []u8) -> [3]int {
 		i := (SIZE / 2 * SIZE + SIZE / 2) * 4
@@ -3777,12 +3815,12 @@ Vertex_Out position(Vertex_In v, Params p) {
 	// From camera (0,4,0.01) looking at (0,0,0), center pixel hits top of custom box (y=1.6 -> z=2.4)
 	// and if shadow light is angled, floor beside the box gets shadowed! Let's angle light slightly:
 	sc_grow.lights[0].position = {2.5, 5, 0}
-	_ = software_render(&sw, &sc_grow, &g, &shaders, W, W, nil, &textures)
+	_ = software_render(&sw, &sc_grow, &g, &shaders, W, W, &textures)
 	depth := software_depth(&sw)
 	testing.expectf(t, depth[W / 2 * W + W / 2] > 0, "custom draw with Alpha_Mask+opacity=0 still writes depth: %v", depth[W / 2 * W + W / 2])
 	// Move camera up/side or inspect floor under directional shadow at x = -0.75 (pixel x=10, box is x in [-0.75, 0.75]):
 	// Light at {2.5, 5, 0} casts box's shadow centered around x = -0.8 (pixel x=9) onto floor while x=+1.5 (pixel x=28) stays lit.
-	px_b4 := software_render(&sw, &sc_grow, &g, &shaders, W, W, nil, &textures)
+	px_b4 := software_render(&sw, &sc_grow, &g, &shaders, W, W, &textures)
 	shad_px := px_b4[(W / 2 * W + 9) * 4]
 	lit_px := px_b4[(W / 2 * W + 28) * 4]
 	testing.expectf(t, shad_px < 80 && lit_px > 120, "custom draw with Alpha_Mask+opacity=0 casts solid shadow: shadowed=%d lit=%d", shad_px, lit_px)

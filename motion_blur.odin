@@ -32,7 +32,7 @@ Motion_Blur :: struct {
 Motion_Tables :: struct {
 	rows, tiles, around: [dynamic][4]f32,
 	programs:            Programs,
-	workers:             [dynamic]Post_Worker,
+	post:                Post_Lanes,
 }
 
 motion_tables_destroy :: proc(t: ^Motion_Tables) {
@@ -40,7 +40,7 @@ motion_tables_destroy :: proc(t: ^Motion_Tables) {
 	delete(t.tiles)
 	delete(t.around)
 	programs_destroy(&t.programs)
-	post_workers_destroy(&t.workers)
+	post_lanes_destroy(&t.post)
 	t^ = {}
 }
 
@@ -83,24 +83,37 @@ motion_chain :: proc "contextless" (width, height: int, params: Motion_Blur) -> 
 
 // `color` (premultiplied light, rows from the top) blurred along `velocity`
 // into `out` (not `color`), each `width x height`, `nearness` ordering what
-// overlaps; `pool` shares the rows. post.frag's motion passes, as the GPU's
-// `record_motion_blur`. A stopped job (oplat's work.stopped()) leaves `out`
-// partly written.
-motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32, pool: ^work.Pool = nil) {
+// overlaps. post.frag's motion passes, as the GPU's `record_motion_blur`.
+// Lane code, as software_render is: alone on a thread that is no lane; in
+// lanes, called by every lane with the same arguments, the rows shared
+// among them, and `out` is whole when it returns. A Motion_Tables blurs one
+// image at a time, and lanes grow its per-lane scratch, so each lane's
+// context.allocator must be safe to use from every lane and outlive the
+// tables. Where the lanes' stop flag is set (oplat's work.stopped()), `out`
+// is left partly written.
+motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32) {
 	mc := motion_chain(width, height, params)
 	block := mc.block
 	tiles_w, tiles_h := mc.tiles_w, mc.tiles_h
-	table_grow_non_zero(&t.rows, tiles_w * height)
-	table_grow_non_zero(&t.tiles, tiles_w * tiles_h)
-	table_grow_non_zero(&t.around, tiles_w * tiles_h)
+	if lane, _ := work.lane_here(); lane == 0 {
+		table_grow_non_zero(&t.rows, tiles_w * height)
+		table_grow_non_zero(&t.tiles, tiles_w * tiles_h)
+		table_grow_non_zero(&t.around, tiles_w * tiles_h)
+		post_begin(&t.post, &t.programs, {.Motion_Rows, .Motion_Tiles, .Motion_Around, .Motion_Gather})
+	}
+	work.lane_sync()
+	// Each pass reads the one before it, whole at the sync point between.
 	n := width * height
 	vel := oksl.channel_image(velocity[:n], width, height)
 	rows := [1][][4]f32{t.rows[:]}
-	post_run(&t.programs, &t.workers, .Motion_Rows, &block, #partial {.Velocity = vel}, rows[:], tiles_w, height, pool)
+	post_run(&t.post, 0, &t.programs, .Motion_Rows, &block, #partial {.Velocity = vel}, rows[:], tiles_w, height)
+	work.lane_sync()
 	tiles := [1][][4]f32{t.tiles[:]}
-	post_run(&t.programs, &t.workers, .Motion_Tiles, &block, #partial {.Motion = oksl.channel_image(t.rows[:], tiles_w, height)}, tiles[:], tiles_w, tiles_h, pool)
+	post_run(&t.post, 1, &t.programs, .Motion_Tiles, &block, #partial {.Motion = oksl.channel_image(t.rows[:], tiles_w, height)}, tiles[:], tiles_w, tiles_h)
+	work.lane_sync()
 	around := [1][][4]f32{t.around[:]}
-	post_run(&t.programs, &t.workers, .Motion_Around, &block, #partial {.Motion = oksl.channel_image(t.tiles[:], tiles_w, tiles_h)}, around[:], tiles_w, tiles_h, pool)
+	post_run(&t.post, 2, &t.programs, .Motion_Around, &block, #partial {.Motion = oksl.channel_image(t.tiles[:], tiles_w, tiles_h)}, around[:], tiles_w, tiles_h)
+	work.lane_sync()
 	gathered := [1][][4]f32{out[:n]}
 	maps := #partial Post_Images {
 		.Light    = oksl.channel_image(color[:n], width, height),
@@ -108,5 +121,6 @@ motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, near
 		.Nearness = oksl.channel_image(nearness[:n], width, height),
 		.Motion   = oksl.channel_image(t.around[:], tiles_w, tiles_h),
 	}
-	post_run(&t.programs, &t.workers, .Motion_Gather, &block, maps, gathered[:], width, height, pool)
+	post_run(&t.post, 3, &t.programs, .Motion_Gather, &block, maps, gathered[:], width, height)
+	work.lane_sync()
 }

@@ -203,7 +203,7 @@ test_gltf_parse_and_animate :: proc(t: ^testing.T) {
 	scene.camera.position = {0, 0, 4}
 	append(&scene.lights, Light{kind = .Directional, color = {1, 1, 1}, intensity = 3, position = {0, 0, 5}})
 	gltf_draw(&scene, &model, anim = 0, time = 0, loop = false)
-	px0 := software_render(&sw, &scene, &geos, nil, 64, 64, nil, &textures)
+	px0 := software_render(&sw, &scene, &geos, nil, 64, 64, &textures)
 	left_t0 := px0[(32 * 64 + 18) * 4 + 3]
 	right_t0 := px0[(32 * 64 + 46) * 4 + 3]
 	testing.expect(t, left_t0 > 200 && right_t0 == 0, "at t=0 quad should cover left side")
@@ -218,7 +218,7 @@ test_gltf_parse_and_animate :: proc(t: ^testing.T) {
 		scene.camera.position = {0, 0, 4}
 		append(&scene.lights, Light{kind = .Directional, color = {1, 1, 1}, intensity = 3, position = {0, 0, 5}})
 		gltf_draw(&scene, &model, anim = 0, time = 1.0, loop = false)
-		px1 := software_render(&sw, &scene, &geos, nil, 64, 64, nil, &textures)
+		px1 := software_render(&sw, &scene, &geos, nil, 64, 64, &textures)
 		left_t1 := px1[(32 * 64 + 18) * 4 + 3]
 		right_t1 := px1[(32 * 64 + 46) * 4 + 3]
 		testing.expect(t, left_t1 == 0 && right_t1 > 200, "at t=1 quad should cover right side")
