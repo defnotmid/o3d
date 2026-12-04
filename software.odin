@@ -322,7 +322,9 @@ worker_destroy :: proc(w: ^Worker) {
 // top: into `out` when it holds them (the caller's image: no copy), else
 // into the renderer's own (returned, borrowed until the next render).
 // `shaders` holds the custom materials' shaders (nil: none); `textures`
-// holds the material textures (nil: none).
+// holds the material textures (nil: none). Run in a job whose stop flag is
+// set (oplat's work.stopped()), it draws nothing past the stop and returns
+// nil (`out` partly written); the renderer draws its next frame as usual.
 software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, width, height: int, pool: ^work.Pool = nil, textures: ^Textures = nil, out: []u8 = nil) -> []u8 {
 	if s.width != width || s.height != height {
 		delete(s.light)
@@ -575,6 +577,11 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 		maps := #partial Post_Images{.Light = oksl.channel_image(frame, width, height), .Bloom = oksl.channel_image(bloom.glow, bloom.width, bloom.height)}
 		post_run_pixels(&s.programs, &s.post_workers, .Output, &block, maps, s.pixels, width, height, pool)
 	}
+	if work.stopped() {
+		// The phases since the stop ran no items (oplat starts no lanes
+		// once it is set): no frame.
+		return nil
+	}
 	return s.pixels
 }
 
@@ -616,6 +623,12 @@ run_pass :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, job: ^Frame_Job
 	job.bands = (job.height + BAND_ROWS - 1) / BAND_ROWS
 	table_grow_non_zero(&s.chunk_bands, s.chunk_count * job.bands)
 	parallel(pool, s.chunk_count, job, transform_chunk)
+	if work.stopped() {
+		// Some chunks' band counts may be unwritten (stale or never set):
+		// sum_bands would size band_tris from them. software_render ends
+		// the frame.
+		return
+	}
 	sum_bands(s, job.bands)
 	parallel(pool, s.chunk_count, job, list_chunk)
 	parallel(pool, job.bands, job, draw)

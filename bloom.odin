@@ -122,7 +122,8 @@ bloom_steps :: proc "contextless" (c: Bloom_Chain, width, height: int, out: ^[BL
 }
 
 // The chain over `frame` (`width x height` light): post.frag's bloom passes,
-// as the GPU's `record_bloom`.
+// as the GPU's `record_bloom`. A stopped job (oplat's work.stopped()) leaves
+// its levels partly written.
 bloom_run :: proc(t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, height: int, programs: ^Programs, workers: ^[dynamic]Post_Worker, pool: ^work.Pool) -> Bloom_Output {
 	steps: [BLOOM_MAX_LEVELS + 2]Bloom_Step
 	n := bloom_steps(c, width, height, &steps)

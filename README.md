@@ -956,7 +956,9 @@ needs), where its shapes would draw garbage.
   `region_targets`), so no frame-sized copy of it is kept.
 - Errors are values (`Error`); no threads of its own: the software
   renderer runs its phases on the caller's oplat `work.Pool`, whose
-  lanes claim a phase's chunks or bands one at a time.
+  lanes claim a phase's chunks or bands one at a time. In a job whose
+  stop flag is set, `software_render` returns nil, drawing nothing past
+  the stop.
 
 ## Next
 

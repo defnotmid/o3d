@@ -61,14 +61,15 @@ post_output_block :: proc "contextless" (width, height: int, tone_mapping: Tone_
 
 // Post pass `pass` over `width x height` into `targets` (one per output
 // location, `width x height` texels each), reading `maps` (one not given
-// reads 0), its block from `block`. `workers` grows to one per lane.
+// reads 0), its block from `block`. `workers` grows to one per lane. A
+// stopped job (oplat's work.stopped()) leaves `targets` partly written.
 post_run :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, targets: [][][4]f32, width, height: int, pool: ^work.Pool) {
 	post_bands(p, workers, pass, block, maps, {targets = targets, width = width, height = height}, pool)
 }
 
 // Post pass `pass`'s light (sRGB-encoded, premultiplied) into `pixels`
 // (RGBA8, `width x height`), as post_run reads; the light stays in its
-// thread's Post_Worker, STAGE_ROWS at a time, until it is packed.
+// lane's Post_Worker, STAGE_ROWS at a time, until it is packed.
 post_run_pixels :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, pixels: []u8, width, height: int, pool: ^work.Pool) {
 	post_bands(p, workers, pass, block, maps, {pixels = pixels[:width * height * 4], width = width, height = height}, pool)
 }

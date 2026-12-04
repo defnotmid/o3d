@@ -149,6 +149,40 @@ test_software_pool :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, differ == 0, "%d bytes differ", differ)
 	}
+	// In a stopped job, with the pool and without, the frame ends at the stop
+	// (no band counts summed from chunks not transformed: the last frame's
+	// lists are still there) and returns nil; the next frame is the same
+	// bytes again.
+	Render :: struct {
+		s:     ^Software,
+		scene: ^Scene,
+		g:     ^Geometries,
+		pool:  ^work.Pool,
+		got:   []u8,
+	}
+	for p in ([2]^work.Pool{&pool, nil}) {
+		r := Render{&pooled, &scene, &g, p, nil}
+		refs := len(pooled.band_tris)
+		stop := true
+		job := work.Job {
+			procedure = proc(data: rawptr) {
+				r := (^Render)(data)
+				r.got = software_render(r.s, r.scene, r.g, nil, W, H, r.pool)
+			},
+			data      = &r,
+			stop      = &stop,
+		}
+		work.spawn(&pool, &job, .High)
+		work.join(&job)
+		testing.expectf(t, r.got == nil, "a stopped render returned %d bytes (pool %v)", len(r.got), p != nil)
+		testing.expectf(t, len(pooled.band_tris) == refs, "a stopped render listed %d band refs where the last frame had %d (pool %v)", len(pooled.band_tris), refs, p != nil)
+		got := software_render(&pooled, &scene, &g, nil, W, H, p)
+		differ := 0
+		for i in 0 ..< len(want) {
+			differ += 1 if got[i] != want[i] else 0
+		}
+		testing.expectf(t, differ == 0, "after a stopped render, %d bytes differ (pool %v)", differ, p != nil)
+	}
 }
 
 // parallel() may run inside spawned jobs on the pool it is given: each

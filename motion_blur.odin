@@ -84,7 +84,8 @@ motion_chain :: proc "contextless" (width, height: int, params: Motion_Blur) -> 
 // `color` (premultiplied light, rows from the top) blurred along `velocity`
 // into `out` (not `color`), each `width x height`, `nearness` ordering what
 // overlaps; `pool` shares the rows. post.frag's motion passes, as the GPU's
-// `record_motion_blur`.
+// `record_motion_blur`. A stopped job (oplat's work.stopped()) leaves `out`
+// partly written.
 motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32, pool: ^work.Pool = nil) {
 	mc := motion_chain(width, height, params)
 	block := mc.block
