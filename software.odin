@@ -1,15 +1,14 @@
 package o3d
 
 import "base:runtime"
-import "core:container/queue"
 import "core:math"
 import "core:math/linalg"
 import "core:mem"
 import "core:slice"
 import "core:sync"
-import "core:thread"
 
 import "deps:oksl"
+import work "deps:oplat/work"
 
 // The CPU renderer: the pixel reference for the GPU's and the path without
 // one. Four samples per pixel (the GPU path's 4x MSAA), a depth per sample,
@@ -43,9 +42,9 @@ Sample_Mask :: bit_set[0 ..< SAMPLES; u8]
 // work in a frame; even, so a band holds whole 2x2 quads.
 BAND_ROWS :: 8
 #assert(BAND_ROWS % 2 == 0)
-// Rows a fullscreen pass writes into a thread's own buffer at a time, before
+// Rows a fullscreen pass writes into a lane's own buffer at a time, before
 // they are copied into the renderer's tables (oksl's batch height, as the
-// interpreter runs 8 x 8 batches): small, since every thread keeps one.
+// interpreter runs 8 x 8 batches): small, since every lane keeps one.
 STAGE_ROWS :: 8
 CHUNK_TRIS :: 8192
 // Quads shaded by one oksl call (a run of one draw's triangles).
@@ -84,7 +83,7 @@ Software :: struct {
 	table_textures:     int,
 	// The frame's joint table (joint_table) and each draw's place in it.
 	joint_table:        [dynamic]Mat4,
-	// The post passes' working memory, one per thread (post.odin), and the
+	// The post passes' working memory, one per lane (post.odin), and the
 	// camera the last frame was drawn through.
 	post_workers:       [dynamic]Post_Worker,
 	camera:             Camera,
@@ -99,7 +98,7 @@ Software :: struct {
 	// Band b's triangles are band_tris[band_start[b]:band_start[b + 1]].
 	band_start:    [dynamic]int,
 	band_tris:     [dynamic]Tri_Ref,
-	// One per thread that runs a phase (the caller is 0).
+	// One per lane of a phase (work.lanes; lane 0 alone without a pool).
 	workers:       [dynamic]Worker,
 	// Each shadow light's depth per texel (shadow.size squared), drawn first.
 	shadow_maps:   [MAX_SHADOWS][]f32,
@@ -324,7 +323,7 @@ worker_destroy :: proc(w: ^Worker) {
 // into the renderer's own (returned, borrowed until the next render).
 // `shaders` holds the custom materials' shaders (nil: none); `textures`
 // holds the material textures (nil: none).
-software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, width, height: int, pool: ^thread.Pool = nil, textures: ^Textures = nil, out: []u8 = nil) -> []u8 {
+software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders: ^Shaders, width, height: int, pool: ^work.Pool = nil, textures: ^Textures = nil, out: []u8 = nil) -> []u8 {
 	if s.width != width || s.height != height {
 		delete(s.light)
 		delete(s.depth)
@@ -354,13 +353,8 @@ software_render :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, shaders:
 	views := [2]Mat4{proj * view, proj * mv.view}
 	shadows: [MAX_SHADOWS]Shadow
 	ns := frame_shadows(active, geos, shaders, views[:1 + int(reflect)], &shadows, &s.expanded)
-	threads := 0
-	if pool != nil {
-		sync.guard(&pool.mutex)
-		threads = len(pool.threads)
-	}
-	if len(s.workers) < threads + 1 {
-		table_grow(&s.workers, threads + 1)
+	if lanes := work.lane_count(pool); len(s.workers) < lanes {
+		table_grow(&s.workers, lanes)
 	}
 	env := shading_environment(active, textures)
 	bg_tex, bg_intensity, bg_lod := shading_background(active, textures)
@@ -617,7 +611,7 @@ software_depth :: proc "contextless" (s: ^Software) -> []f32 {
 // The phases over the draws `s.order[first:last]` into a `job.width x
 // job.height` target, its bands drawn by `draw`.
 @(private = "file")
-run_pass :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, job: ^Frame_Job, pool: ^thread.Pool, draw: proc(data: rawptr, band, worker: int), first, last: int) {
+run_pass :: proc(s: ^Software, scene: ^Scene, geos: ^Geometries, job: ^Frame_Job, pool: ^work.Pool, draw: proc(data: rawptr, band, worker: int), first, last: int) {
 	make_chunks(s, scene, geos, first, last)
 	job.bands = (job.height + BAND_ROWS - 1) / BAND_ROWS
 	table_grow_non_zero(&s.chunk_bands, s.chunk_count * job.bands)
@@ -980,92 +974,34 @@ emit :: proc(c: ^Chunk, clip: [3]Vec4, values: [3][^]f32, keep: ^Corner_Floats, 
 	append(&c.tris, t)
 }
 
-// Runs `work(data, i, worker)` for every i in 0 ..< count: on the caller
-// (worker 0) and up to a pool thread per item (worker 1 + its task), each
-// claiming the next item until none is left. The caller then takes the
-// tasks no thread has started off the pool's queue (so it may run in a
-// task on the same pool, even on all its threads at once), waits for the
-// others to finish, and takes them off the pool's done list, which would
-// otherwise keep every task of every frame (the caller's own done tasks
-// stay).
+// Runs `fn(data, i, lane)` for every i in 0 ..< count on the pool's lanes
+// (work.lanes; the caller's alone without a pool): each lane claims the
+// next item until none is left, so items of uneven cost spread over the
+// lanes, and `lane` picks the scratch the caller sized to work.lane_count.
+// Items run in the caller's context, each lane with its own temp
+// allocator; a lane claims no more once its job's stop flag is set.
 @(private)
-parallel :: proc(pool: ^thread.Pool, count: int, data: rawptr, work: proc(data: rawptr, i, worker: int)) {
-	Parallel :: struct {
-		count:   int,
-		data:    rawptr,
-		work:    proc(data: rawptr, i, worker: int),
-		next:    int, // atomic: the next item
-		running: int, // atomic: tasks not finished
-		ctx:     runtime.Context,
+parallel :: proc(pool: ^work.Pool, count: int, data: rawptr, fn: proc(data: rawptr, i, lane: int)) {
+	Claim :: struct {
+		next:  int, // atomic: the next item
+		count: int,
+		data:  rawptr,
+		fn:    proc(data: rawptr, i, lane: int),
+		ctx:   runtime.Context,
 	}
-	claim :: proc(p: ^Parallel, worker: int) {
+	c := Claim{count = count, data = data, fn = fn, ctx = context}
+	work.lanes(pool, count, proc(p: rawptr, lane, _: int) {
+		c := (^Claim)(p)
 		temp := context.temp_allocator
-		context = p.ctx
-		if worker > 0 {
-			context.temp_allocator = temp
-		}
-		for {
-			i := sync.atomic_add(&p.next, 1)
-			if i >= p.count {
+		context = c.ctx
+		context.temp_allocator = temp
+		for !work.stopped() {
+			i := sync.atomic_add(&c.next, 1)
+			if i >= c.count {
 				return
 			}
-			p.work(p.data, i, worker)
+			c.fn(c.data, i, lane)
 		}
-	}
-	task :: proc(t: thread.Task) {
-		p := (^Parallel)(t.data)
-		claim(p, 1 + t.user_index)
-		sync.atomic_sub(&p.running, 1)
-	}
-	p := Parallel{count = count, data = data, work = work, ctx = context}
-	helpers := 0
-	if pool != nil {
-		sync.guard(&pool.mutex)
-		helpers = min(len(pool.threads), count - 1)
-	}
-	p.running = max(helpers, 0)
-	for i in 0 ..< helpers {
-		thread.pool_add_task(pool, context.allocator, task, rawptr(&p), i) // waited for below
-	}
-	claim(&p, 0)
-	// Every item is taken: a task not started would find none. Its post
-	// on the pool's semaphore stays, and the thread it wakes finds no task
-	// and waits again.
-	left := helpers
-	if helpers > 0 {
-		sync.guard(&pool.mutex)
-		kept := 0
-		for i in 0 ..< queue.len(pool.tasks) {
-			task := queue.get(&pool.tasks, i)
-			if task.data == rawptr(&p) {
-				sync.atomic_sub(&pool.num_waiting, 1)
-				sync.atomic_sub(&pool.num_outstanding, 1)
-				sync.atomic_sub(&p.running, 1)
-				left -= 1
-				continue
-			}
-			queue.set(&pool.tasks, kept, task)
-			kept += 1
-		}
-		queue.consume_back(&pool.tasks, queue.len(pool.tasks) - kept)
-	}
-	for sync.atomic_load(&p.running) > 0 {
-		thread.yield()
-	}
-	// A task joins the done list just after it returns: the newest are ours.
-	for left > 0 {
-		sync.lock(&pool.mutex)
-		for i := len(pool.tasks_done) - 1; i >= 0 && left > 0; i -= 1 {
-			if pool.tasks_done[i].data == rawptr(&p) {
-				ordered_remove(&pool.tasks_done, i)
-				sync.atomic_sub(&pool.num_done, 1)
-				left -= 1
-			}
-		}
-		sync.unlock(&pool.mutex)
-		if left > 0 {
-			thread.yield()
-		}
-	}
+	}, &c)
 }
 

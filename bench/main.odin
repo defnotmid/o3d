@@ -7,11 +7,11 @@ import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
-import "core:thread"
 import "core:time"
 
 import curves "deps:ocurves"
 import "deps:oksl"
+import work "deps:oplat/work"
 
 import o3d ".."
 
@@ -129,7 +129,7 @@ run_case :: proc(
 	scene: ^o3d.Scene,
 	geos: ^o3d.Geometries,
 	textures: ^o3d.Textures,
-	pool: ^thread.Pool,
+	pool: ^work.Pool,
 	width, height: int,
 	warmup, iters: int,
 	shaders: ^o3d.Shaders = nil,
@@ -427,11 +427,10 @@ main :: proc() {
 	sw: o3d.Software
 	defer o3d.software_destroy(&sw)
 
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	defer thread.pool_destroy(&pool)
-	thread.pool_start(&pool)
-	defer thread.pool_join(&pool)
+	pool: work.Pool
+	pool_ok := work.pool_init(&pool, 4)
+	assert(pool_ok, "pool_init")
+	defer work.pool_destroy(&pool)
 
 	{
 		geos: o3d.Geometries
@@ -440,8 +439,9 @@ main :: proc() {
 		defer o3d.scene_destroy(&scene)
 		build_small_scene(&scene, &geos, nil)
 
-		run_case("small_untextured (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
-		run_case("small_untextured (pool)", &sw, &scene, &geos, nil, &pool, W, H, WARMUP, ITERS)
+		d0 := run_case("small_untextured (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
+		d1 := run_case("small_untextured (pool)", &sw, &scene, &geos, nil, &pool, W, H, WARMUP, ITERS)
+		assert(d0 == d1, "small_untextured 1T vs pool digest mismatch")
 	}
 
 	{
@@ -469,8 +469,9 @@ main :: proc() {
 		append(&scene.draws, o3d.Draw{circle, o3d.compose({-1, 1.2, 0.8}, {0, 0.3, 0}, {0.5, 0.5, 0.5}), solid})
 		append(&scene.draws, o3d.Draw{circle, o3d.compose({1, 1.2, 0.8}, {0, -0.3, 0}, {0.5, 0.5, 0.5}), clear})
 
-		run_case("small_curves     (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
-		run_case("small_curves     (pool)", &sw, &scene, &geos, nil, &pool, W, H, WARMUP, ITERS)
+		d0 := run_case("small_curves     (1T, 0-alloc)", &sw, &scene, &geos, nil, nil, W, H, WARMUP, ITERS)
+		d1 := run_case("small_curves     (pool)", &sw, &scene, &geos, nil, &pool, W, H, WARMUP, ITERS)
+		assert(d0 == d1, "small_curves 1T vs pool digest mismatch")
 	}
 
 	{
@@ -482,8 +483,9 @@ main :: proc() {
 		defer o3d.scene_destroy(&scene)
 		build_small_scene(&scene, &geos, &textures)
 
-		run_case("small_textured   (1T, 0-alloc)", &sw, &scene, &geos, &textures, nil, W, H, WARMUP, ITERS)
-		run_case("small_textured   (pool)", &sw, &scene, &geos, &textures, &pool, W, H, WARMUP, ITERS)
+		dt0 := run_case("small_textured   (1T, 0-alloc)", &sw, &scene, &geos, &textures, nil, W, H, WARMUP, ITERS)
+		dt1 := run_case("small_textured   (pool)", &sw, &scene, &geos, &textures, &pool, W, H, WARMUP, ITERS)
+		assert(dt0 == dt1, "small_textured 1T vs pool digest mismatch")
 
 		EW, EH :: 64, 32
 		env_px: [EW * EH * 4]u8
@@ -506,8 +508,9 @@ main :: proc() {
 		scene.environment = env_id
 		scene.background = env_id
 
-		run_case("small_env        (1T, 0-alloc)", &sw, &scene, &geos, &textures, nil, W, H, WARMUP, ITERS)
-		run_case("small_env        (pool)", &sw, &scene, &geos, &textures, &pool, W, H, WARMUP, ITERS)
+		de0 := run_case("small_env        (1T, 0-alloc)", &sw, &scene, &geos, &textures, nil, W, H, WARMUP, ITERS)
+		de1 := run_case("small_env        (pool)", &sw, &scene, &geos, &textures, &pool, W, H, WARMUP, ITERS)
+		assert(de0 == de1, "small_env 1T vs pool digest mismatch")
 	}
 
 	{

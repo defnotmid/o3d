@@ -1,9 +1,9 @@
 package o3d
 
 import "core:math"
-import "core:thread"
 
 import "deps:oksl"
+import work "deps:oplat/work"
 
 // Depth of field on the software renderer (`focus_of`), post.frag's focus
 // passes as the GPU runs them: once the frame's pass has resolved its light
@@ -65,7 +65,7 @@ focus_chain :: proc "contextless" (width, height: int, f: Focus, camera: Camera,
 // along its motion) and depth (`s.depth_map`), blurred by `f`, the bloom
 // added, tone mapped and encoded: post.frag's focus passes, as the GPU's.
 @(private)
-depth_of_field :: proc(s: ^Software, frame: [][4]f32, f: Focus, camera: Camera, tone_mapping: Tone_Mapping, tone_exposure: f32, bloom: Bloom_Output, pool: ^thread.Pool) {
+depth_of_field :: proc(s: ^Software, frame: [][4]f32, f: Focus, camera: Camera, tone_mapping: Tone_Mapping, tone_exposure: f32, bloom: Bloom_Output, pool: ^work.Pool) {
 	w, h := s.width, s.height
 	n := w * h
 	fc := focus_chain(w, h, f, camera, tone_mapping, tone_exposure, bloom.gain)

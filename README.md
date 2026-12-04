@@ -952,10 +952,11 @@ needs), where its shapes would draw garbage.
   their programs over the frame in bands of rows (`post.odin`); a pass
   whose light goes straight into the renderer's own tables (the
   background, the far plane's velocity and nearness, the output's pixels)
-  writes 8 rows at a time into its thread's own small buffer (oksl's
+  writes 8 rows at a time into its lane's own small buffer (oksl's
   `region_targets`), so no frame-sized copy of it is kept.
 - Errors are values (`Error`); no threads of its own: the software
-  renderer runs its phases on the caller's `thread.Pool`.
+  renderer runs its phases on the caller's oplat `work.Pool`, whose
+  lanes claim a phase's chunks or bands one at a time.
 
 ## Next
 

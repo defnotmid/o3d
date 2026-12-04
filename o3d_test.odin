@@ -6,8 +6,7 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
-import "core:thread"
-import "core:time"
+import work "deps:oplat/work"
 
 // Every primitive's triangles wind counter-clockwise seen from outside: the
 // face normal agrees with the vertex normals. They share one vertex and index
@@ -139,13 +138,9 @@ test_software_pool :: proc(t: ^testing.T) {
 	defer software_destroy(&alone)
 	defer software_destroy(&pooled)
 	want := software_render(&alone, &scene, &g, nil, W, H)
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_join(&pool)
-		thread.pool_destroy(&pool)
-	}
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 4))
+	defer work.pool_destroy(&pool)
 	for _ in 0 ..< 2 { // the second frame reuses the chunks' lists
 		got := software_render(&pooled, &scene, &g, nil, W, H, &pool)
 		differ := 0
@@ -153,48 +148,39 @@ test_software_pool :: proc(t: ^testing.T) {
 			differ += 1 if got[i] != want[i] else 0
 		}
 		testing.expectf(t, differ == 0, "%d bytes differ", differ)
-		testing.expectf(t, thread.pool_is_empty(&pool), "%d tasks left done on the pool", thread.pool_num_done(&pool))
 	}
 }
 
-// parallel() may run in a task on the pool it is given, on all the pool's
-// threads at once: each takes its tasks no thread is free to start off the
-// queue instead of waiting for them, and the pool is left with only the
-// outer tasks done.
+// parallel() may run inside spawned jobs on the pool it is given: each
+// completes without waiting behind other pool work.
 @(test)
 test_parallel_in_pool_tasks :: proc(t: ^testing.T) {
 	THREADS :: 2
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, THREADS)
-	thread.pool_start(&pool)
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, THREADS))
+	defer work.pool_destroy(&pool)
 	Outer :: struct {
-		pool:      ^thread.Pool,
+		pool:      ^work.Pool,
 		sum, done: int, // atomic
 	}
 	o := Outer{pool = &pool}
-	outer :: proc(task: thread.Task) {
-		o := (^Outer)(task.data)
+	outer :: proc(data: rawptr) {
+		o := (^Outer)(data)
 		parallel(o.pool, 64, o, proc(data: rawptr, i, _: int) {
 			sync.atomic_add(&(^Outer)(data).sum, i)
 		})
 		sync.atomic_add(&o.done, 1)
 	}
-	for i in 0 ..< THREADS {
-		thread.pool_add_task(&pool, context.allocator, outer, &o, i)
+	jobs: [THREADS]work.Job
+	for &job in jobs {
+		job = {procedure = outer, data = &o}
+		work.spawn(&pool, &job, .High)
 	}
-	start := time.tick_now()
-	for sync.atomic_load(&o.done) < THREADS && time.tick_since(start) < 10 * time.Second {
-		thread.yield()
+	for &job in jobs {
+		work.join(&job)
 	}
-	if !testing.expectf(t, sync.atomic_load(&o.done) == THREADS, "%d of %d outer tasks finished in 10 s", sync.atomic_load(&o.done), THREADS) {
-		return // its threads are stuck: left to the process's exit
-	}
+	testing.expect_value(t, sync.atomic_load(&o.done), THREADS)
 	testing.expect_value(t, sync.atomic_load(&o.sum), THREADS * (63 * 64 / 2))
-	thread.pool_join(&pool)
-	testing.expect_value(t, thread.pool_num_waiting(&pool), 0)
-	testing.expect_value(t, thread.pool_num_outstanding(&pool), 0)
-	testing.expect_value(t, thread.pool_num_done(&pool), THREADS)
-	thread.pool_destroy(&pool)
 }
 
 // draw_order keeps the draws that can be seen: with geometry, their bounding
@@ -473,13 +459,9 @@ test_software_shader_material :: proc(t: ^testing.T) {
 	c := at(px, W / 2, W / 2)
 	testing.expectf(t, c[3] == 255 && c[1] > 200 && c[0] < 140, "centre %v", c)
 	testing.expect_value(t, at(px, 2, 2), [4]u8{0, 0, 0, 0})
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_join(&pool)
-		thread.pool_destroy(&pool)
-	}
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 4))
+	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
 	got := software_render(&pooled, &scene, &g, &shaders, W, W, &pool)
@@ -527,13 +509,9 @@ test_software_shadow :: proc(t: ^testing.T) {
 	edge := luma(px, LEFT, 32)
 	testing.expectf(t, edge > shadowed && edge < open, "edge %d between %d and %d", edge, shadowed, open)
 
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_join(&pool)
-		thread.pool_destroy(&pool)
-	}
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 4))
+	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
 	got := software_render(&pooled, &scene, &g, nil, W, W, &pool)
@@ -676,13 +654,9 @@ test_software_textures :: proc(t: ^testing.T) {
 	testing.expectf(t, bot_left[1] > bot_left[0] * 2, "bot_left green: %v", bot_left)
 	testing.expectf(t, bot_right[2] > 200, "bot_right blue emissive: %v", bot_right)
 
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_join(&pool)
-		thread.pool_destroy(&pool)
-	}
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 4))
+	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
 	got := software_render(&pooled, &scene, &g, nil, W, W, &pool, &textures)
@@ -787,13 +761,9 @@ test_software_environment :: proc(t: ^testing.T) {
 	testing.expectf(t, top_matte[2] > bot_matte[2] && bot_matte[0] > top_matte[0] - 15, "matte irradiance top=%v bot=%v", top_matte, bot_matte)
 
 	// 5. Pool renders byte-identical pixels.
-	pool: thread.Pool
-	thread.pool_init(&pool, context.allocator, 4)
-	thread.pool_start(&pool)
-	defer {
-		thread.pool_join(&pool)
-		thread.pool_destroy(&pool)
-	}
+	pool: work.Pool
+	testing.expect(t, work.pool_init(&pool, 4))
+	defer work.pool_destroy(&pool)
 	pooled: Software
 	defer software_destroy(&pooled)
 	got := software_render(&pooled, &scene, &g, nil, W, W, &pool, &textures)

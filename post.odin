@@ -7,10 +7,9 @@ package o3d
 // field's phases and the motion blur's.
 
 import "core:mem"
-import "core:sync"
-import "core:thread"
 
 import "deps:oksl"
+import work "deps:oplat/work"
 
 // What a post pass reads under a name (oksl.channel_image: 4, 2 or 1
 // floats a texel, `width x height`): its texture table, Post_Block.maps
@@ -62,20 +61,20 @@ post_output_block :: proc "contextless" (width, height: int, tone_mapping: Tone_
 
 // Post pass `pass` over `width x height` into `targets` (one per output
 // location, `width x height` texels each), reading `maps` (one not given
-// reads 0), its block from `block`. `workers` grows to one per thread.
-post_run :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, targets: [][][4]f32, width, height: int, pool: ^thread.Pool) {
+// reads 0), its block from `block`. `workers` grows to one per lane.
+post_run :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, targets: [][][4]f32, width, height: int, pool: ^work.Pool) {
 	post_bands(p, workers, pass, block, maps, {targets = targets, width = width, height = height}, pool)
 }
 
 // Post pass `pass`'s light (sRGB-encoded, premultiplied) into `pixels`
 // (RGBA8, `width x height`), as post_run reads; the light stays in its
 // thread's Post_Worker, STAGE_ROWS at a time, until it is packed.
-post_run_pixels :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, pixels: []u8, width, height: int, pool: ^thread.Pool) {
+post_run_pixels :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, pixels: []u8, width, height: int, pool: ^work.Pool) {
 	post_bands(p, workers, pass, block, maps, {pixels = pixels[:width * height * 4], width = width, height = height}, pool)
 }
 
 @(private = "file")
-post_bands :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, job: Post_Job, pool: ^thread.Pool) {
+post_bands :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, block: ^Post_Block, maps: Post_Images, job: Post_Job, pool: ^work.Pool) {
 	job := job
 	x := pass_get(p, pass)
 	if x == nil || job.width <= 0 || job.height <= 0 {
@@ -87,13 +86,8 @@ post_bands :: proc(p: ^Programs, workers: ^[dynamic]Post_Worker, pass: Pass, blo
 	}
 	job.block.linear_sampler = SAMPLER_FRAME
 	job.spans[0], job.push = pass_span(&job.block)
-	threads := 1
-	if pool != nil {
-		sync.guard(&pool.mutex)
-		threads += len(pool.threads)
-	}
-	if len(workers) < threads {
-		resize(workers, threads)
+	if lanes := work.lane_count(pool); len(workers) < lanes {
+		resize(workers, lanes)
 	}
 	job.workers = workers[:]
 	parallel(pool, (job.height + POST_ROWS - 1) / POST_ROWS, &job, proc(data: rawptr, band, worker: int) {

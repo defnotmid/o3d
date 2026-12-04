@@ -17,9 +17,9 @@ env:
 
 # o3d reads oksl (the shader compiler: o3d's shading is GLSL compiled at
 # load), ocurves (exact shapes' curves, and the curves.GLSL its shaders
-# include), oicut (image decoding and PNG writing) and oplat (gpu/, which
-# oplatgpu draws with) through `-collection:deps=..`, so the job checks
-# them out side by side:
+# include), oicut (image decoding and PNG writing) and oplat (work/, which
+# the software renderer runs on, and gpu/, which oplatgpu draws with)
+# through `-collection:deps=..`, so the job checks them out side by side:
 #   $GITHUB_WORKSPACE/{o3d,oksl,ocurves,oicut,oplat}
 # All are pinned to tags. The core package (the software renderer, which
 # runs every shader in oksl) is tested with oksl's JIT and with its
@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oksl
-          ref: v0.1.25
+          ref: v0.1.26
           path: oksl
       - uses: actions/checkout@v4
         with:
@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: defnotmid/oplat
-          ref: v0.1.13
+          ref: v0.1.17
           path: oplat
 
       - name: Cache Odin

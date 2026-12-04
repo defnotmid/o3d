@@ -1,8 +1,8 @@
 package o3d
 
-import "core:thread"
 
 import "deps:oksl"
+import work "deps:oplat/work"
 
 // Bloom over a frame's light, before its tone mapping, as ovg's `.Bloom` filter
 // over a 2D layer: the same numbers give the same glow. Each pixel's light above
@@ -123,7 +123,7 @@ bloom_steps :: proc "contextless" (c: Bloom_Chain, width, height: int, out: ^[BL
 
 // The chain over `frame` (`width x height` light): post.frag's bloom passes,
 // as the GPU's `record_bloom`.
-bloom_run :: proc(t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, height: int, programs: ^Programs, workers: ^[dynamic]Post_Worker, pool: ^thread.Pool) -> Bloom_Output {
+bloom_run :: proc(t: ^Bloom_Tables, c: Bloom_Chain, frame: [][4]f32, width, height: int, programs: ^Programs, workers: ^[dynamic]Post_Worker, pool: ^work.Pool) -> Bloom_Output {
 	steps: [BLOOM_MAX_LEVELS + 2]Bloom_Step
 	n := bloom_steps(c, width, height, &steps)
 	last_w, last_h := 0, 0

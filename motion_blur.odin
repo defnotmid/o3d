@@ -1,9 +1,9 @@
 package o3d
 
 import "core:math"
-import "core:thread"
 
 import "deps:oksl"
+import work "deps:oplat/work"
 
 // Motion blur over a frame's light, McGuire, Hennessy, Bukowski and Osman's
 // reconstruction filter ("A Reconstruction Filter for Plausible Motion
@@ -85,7 +85,7 @@ motion_chain :: proc "contextless" (width, height: int, params: Motion_Blur) -> 
 // into `out` (not `color`), each `width x height`, `nearness` ordering what
 // overlaps; `pool` shares the rows. post.frag's motion passes, as the GPU's
 // `record_motion_blur`.
-motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32, pool: ^thread.Pool = nil) {
+motion_blur :: proc(t: ^Motion_Tables, color: [][4]f32, velocity: [][2]f32, nearness: []f32, width, height: int, params: Motion_Blur, out: [][4]f32, pool: ^work.Pool = nil) {
 	mc := motion_chain(width, height, params)
 	block := mc.block
 	tiles_w, tiles_h := mc.tiles_w, mc.tiles_h
