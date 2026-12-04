@@ -838,28 +838,23 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 		return nil
 	}
 
-	// Begun once the last upload is done, so the slab is free to refill.
-	upload_begin(g)
-	if total_bytes > g.upload_capacity || g.upload_slab == 0 {
-		cap_bytes := max(total_bytes, g.upload_capacity * 2, 1 << 20)
-		if g.upload_slab != 0 {
-			gpu.slab_destroy(g.device, g.upload_slab)
-			g.upload_slab, g.upload_gpu, g.upload_capacity = 0, 0, 0
-		}
-		s, err := gpu.slab_create(g.device, .Cpu_Write, int(cap_bytes))
-		if err != .None {
-			destroy_new_texs(g, new_texs)
-			g.mirrored = {}
-			return .Out_Of_Memory
-		}
-		g.upload_slab = s
-		g.upload_gpu = gpu.slab_gpu(g.device, s)
-		g.upload_capacity = cap_bytes
+	// The upload's own staging slab, of just its bytes: upload_submit
+	// retires it, to be freed once the copies out of it are done, so a
+	// large model's upload leaves no staging memory behind.
+	assert(g.upload_slab == 0, "an upload's staging slab is retired by upload_submit")
+	staging, err := gpu.slab_create(g.device, .Cpu_Write, int(total_bytes))
+	if err != .None {
+		destroy_new_texs(g, new_texs)
+		g.mirrored = {}
+		return .Out_Of_Memory
 	}
+	g.upload_slab = staging
+	upload_gpu := gpu.slab_gpu(g.device, staging)
+	upload_begin(g)
 
 	// Phase 2: everything allocated; copy into staging slab and record uploads
 	// (into g.upload_rec, which prepare submits).
-	cpu := gpu.slab_cpu(g.device, g.upload_slab)
+	cpu := gpu.slab_cpu(g.device, staging)
 	at: u32
 
 	for p in Pool {
@@ -871,7 +866,7 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 		}
 		n := sz - ps.uploaded
 		mem.copy(&cpu[at], raw_data(data[ps.uploaded:]), int(n))
-		gpu.copy_buffer_to_buffer(&g.upload_rec, g.upload_gpu + gpu.Gpu_Ptr(at), ps.gpu_ptr + gpu.Gpu_Ptr(ps.uploaded), int(n))
+		gpu.copy_buffer_to_buffer(&g.upload_rec, upload_gpu + gpu.Gpu_Ptr(at), ps.gpu_ptr + gpu.Gpu_Ptr(ps.uploaded), int(n))
 		ps.uploaded = sz
 		at += align16(n)
 	}
@@ -894,7 +889,7 @@ upload_static_and_textures :: proc(g: ^GPU, geos: ^o3d.Geometries, textures: ^o3
 			for l in u32(0) ..< tex.levels {
 				mw, mh := max(tex.width >> l, 1), max(tex.height >> l, 1)
 				mip_off := (tex.mips[l] - tex.first_texel) * texel_size
-				gpu.copy_buffer_to_texture(&g.upload_rec, g.upload_gpu + gpu.Gpu_Ptr(at + mip_off), gpu_tex, {level = l, width = mw, height = mh})
+				gpu.copy_buffer_to_texture(&g.upload_rec, upload_gpu + gpu.Gpu_Ptr(at + mip_off), gpu_tex, {level = l, width = mw, height = mh})
 			}
 			at += align16(byte_size)
 		}
@@ -937,7 +932,8 @@ upload_begin :: proc(g: ^GPU) -> ^gpu.Recorder {
 }
 
 // Submits g.upload_rec if upload_begin began it, noting its point on g.use
-// and on u, the Use the textures it initialized are retired against.
+// and on u, the Use the textures it initialized are retired against, and
+// retires the staging slab its copies read against that point.
 @(private)
 upload_submit :: proc(g: ^GPU, u: ^Use) {
 	if g.uploading {
@@ -945,6 +941,11 @@ upload_submit :: proc(g: ^GPU, u: ^Use) {
 		pt := gpu.submit(&g.upload_rec)
 		use_note_point(&g.use, pt)
 		use_note_point(u, pt)
+		if g.upload_slab != 0 {
+			copies := Use{point = pt}
+			retire_slab(g, g.upload_slab, &copies)
+			g.upload_slab = 0
+		}
 	}
 }
 

@@ -966,7 +966,17 @@ needs), where its shapes would draw garbage.
   the stop. Everything else is single-thread code, the loaders
   included: one thread calls it, on a thread that is no lane or on one lane
   of several (a load's images decode there as one lane of one, by
-  `work.lane_alone`, though oicut's decoders are lane code). Once the GPU device is lost (`gpu.lost`), `oplatgpu`'s
+  `work.lane_alone`, though oicut's decoders are lane code). A model
+  load counts what it adds before it adds it, so `Geometries` and
+  `Textures` grow once, to just that; what it keeps (the tables and the
+  `Model`) comes from `context.allocator`, and its scratch (the file's
+  bytes, decoders' buffers) is temporary memory, so a load into the
+  caller's arena leaves the model there and nothing else. On a thread
+  told to stop (`work.stopped()`, a cancelled `work.Cache` build) a load
+  returns its error type's `Stopped` (`model_load`: false) with the tables
+  as it found them, and never a model with images missing. `oplatgpu`
+  stages each upload in a buffer of its own, freed once its copies are
+  done, so a large model's upload leaves no staging memory behind. Once the GPU device is lost (`gpu.lost`), `oplatgpu`'s
   prepare, record and read procs return `.Device`.
 
 ## Next

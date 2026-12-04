@@ -224,6 +224,15 @@ table_grow_non_zero :: #force_inline proc(table: ^[dynamic]$T, length: int) {
 	non_zero_resize(table, length)
 }
 
+// Room for `more` elements past the table's length, exactly: for a load
+// that has counted what it adds, so the table grows once and an arena
+// keeps no outgrown copy of it. The room is not zeroed.
+table_reserve :: #force_inline proc(table: ^[dynamic]$T, more: int) {
+	if length := len(table^) + more; length > cap(table^) {
+		non_zero_reserve(table, length)
+	}
+}
+
 
 // ---- generations ------------------------------------------------------------------------
 

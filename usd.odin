@@ -7,6 +7,7 @@ import "core:math/linalg"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import work "deps:oplat/work"
 
 // USD (`.usdz`, `.usdc`) into the same flat `Model`, `Geometries` and
 // `Textures` tables as `gltf_load`, so `gltf_draw` draws it. A USDZ's
@@ -36,11 +37,11 @@ import "core:strings"
 // for) is named in `Model.warnings`.
 
 usd_load :: proc(path: string, geos: ^Geometries, textures: ^Textures = nil, limits: ^Limits = nil) -> (m: Model, err: Usd_Error) {
-	bytes, read_err := os.read_entire_file(path, context.allocator)
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	bytes, read_err := os.read_entire_file(path, context.temp_allocator)
 	if read_err != nil {
 		return {}, .Io if os.exists(path) else .File_Not_Found
 	}
-	defer delete(bytes)
 	slash := max(strings.last_index_byte(path, '/'), strings.last_index_byte(path, '\\'))
 	return usd_parse(bytes, geos, textures, path[:slash] if slash >= 0 else "", limits)
 }
@@ -53,7 +54,7 @@ usd_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 	}
 	// The build's scratch is gone on return: what the model keeps is copied.
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-	b := Usd_Builder{geos = geos, textures = textures, base_dir = base_dir, m = &m}
+	b := Usd_Builder{geos = geos, staged = texture_stage(textures), base_dir = base_dir, m = &m}
 	defer if b.zip.bytes != nil {
 		zip_close(&b.zip)
 	}
@@ -90,7 +91,14 @@ usd_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 		return {}, lerr
 	}
 	b.l = &l
-	usd_build(&b)
+	mark := geometry_mark(geos)
+	if usd_build(&b); work.stopped() {
+		// Stopped part way, or with images a stopped decoder left out.
+		model_destroy(&m)
+		geometry_rewind(geos, mark)
+		return {}, .Stopped
+	}
+	texture_stage_publish(&b.staged)
 	budget_warn(&l.budget, &m.warnings)
 	for w in b.warned {
 		append(&m.warnings, strings.clone(w))
@@ -111,7 +119,8 @@ Usd_Builder :: struct {
 	l:          ^Usd_Layer,
 	m:          ^Model,
 	geos:       ^Geometries,
-	textures:   ^Textures,
+	// The model's images, added to the caller's table once all are known.
+	staged:     Texture_Stage,
 	base_dir:   string,
 	zip:        Zip_Archive, // a USDZ's members
 	// Every composed prim's sources (path indices, strongest first): a
@@ -143,6 +152,40 @@ Usd_Builder :: struct {
 	// By primitive: the mesh part it is (a subset's index, or the subset
 	// count for the faces in none), for instances to bind their own.
 	prim_part:  [dynamic]i32,
+	// The meshes planned as the prims are walked, filled once the tables
+	// have room for them all: the vertices and indices they were planned.
+	jobs:       [dynamic]Usd_Mesh_Job,
+	room:       struct {
+		vertices, indices: int,
+	},
+}
+
+// A GeomSubset bound to a material: its faces, its material, and the
+// property its faces come from.
+@(private = "file")
+Usd_Subset :: struct {
+	faces:    []i64,
+	material: i32,
+	key:      i32,
+}
+
+// A mesh planned (build_mesh) and not yet filled (fill_mesh), in temporary
+// memory: the prim's sources and subsets; each face's first corner (and
+// one past the last face's) and its part (-1: left out), of the `corners`
+// the mesh has; the primvar its texture coordinates come from; its
+// primitives (one per part with faces, in part order: `prim_part` has each
+// one's part); and the vertices planned for it.
+@(private = "file")
+Usd_Mesh_Job :: struct {
+	sources:    []i32,
+	subsets:    []Usd_Subset,
+	face_first: []int,
+	face_part:  []i32,
+	corners:    int,
+	st_name:    string,
+	first_prim: u32,
+	prim_count: u32,
+	vertices:   int,
 }
 
 // A mesh's columns as read, and what it is built with: kept warm from one
@@ -157,10 +200,6 @@ Usd_Mesh_Scratch :: struct {
 	st:             [dynamic]f32,
 	st_indices:     [dynamic]i64,
 	smooth:         [dynamic]Vec3,
-	// Each face's first corner (and one past the last face's), and its
-	// part (-1: left out).
-	face_first:     [dynamic]int,
-	face_part:      [dynamic]i32,
 	// The faces part by part, each part's in order.
 	part_faces:     [dynamic]i32,
 	// The vertices of a face's corners, for its triangles.
@@ -274,6 +313,7 @@ usd_build :: proc(b: ^Usd_Builder) {
 		b.names[p] = b.token_of[USD_PROPS[p]] or_else -1
 	}
 	b.prim_part = make([dynamic]i32, context.temp_allocator)
+	b.jobs = make([dynamic]Usd_Mesh_Job, context.temp_allocator)
 	b.ints = make([dynamic]i64, context.temp_allocator)
 	b.floats = make([dynamic]f32, context.temp_allocator)
 	b.tokens = make([dynamic]u32, context.temp_allocator)
@@ -287,8 +327,6 @@ usd_build :: proc(b: ^Usd_Builder) {
 		st             = make([dynamic]f32, context.temp_allocator),
 		st_indices     = make([dynamic]i64, context.temp_allocator),
 		smooth         = make([dynamic]Vec3, context.temp_allocator),
-		face_first     = make([dynamic]int, context.temp_allocator),
-		face_part      = make([dynamic]i32, context.temp_allocator),
 		part_faces     = make([dynamic]i32, context.temp_allocator),
 		face_vertices  = make([dynamic]u32, context.temp_allocator),
 		point_vertex   = make([dynamic]i32, context.temp_allocator),
@@ -332,6 +370,16 @@ usd_build :: proc(b: ^Usd_Builder) {
 			build_prim(b, {first, len(b.sources) - first}, i32(t), 0, 0, 0)
 			resize(&b.sources, first)
 		}
+	}
+
+	// The meshes, into tables grown once to what they were planned.
+	table_reserve(&b.geos.vertices, b.room.vertices)
+	table_reserve(&b.geos.indices, b.room.indices)
+	for &job in b.jobs {
+		if work.stopped() {
+			return
+		}
+		fill_mesh(b, &job)
 	}
 }
 
@@ -457,7 +505,7 @@ target :: proc(b: ^Usd_Builder, p: Usd_Prim, prop: Usd_Prop, field: Usd_Name) ->
 build_prim :: proc(b: ^Usd_Builder, p: Usd_Prim, name: i32, parent: i32, binding: i32, depth: int) {
 	l := b.l
 	binding := binding
-	if p.count == 0 {
+	if p.count == 0 || work.stopped() {
 		return
 	}
 	if depth > l.budget.limits[.Depth] {
@@ -677,6 +725,8 @@ Usd_Primvar :: struct {
 	values:        []f32,
 	components:    int,
 	indices:       []i64,
+	// Its elements: the indices, or the values without them.
+	count:         int,
 	interpolation: Usd_Interpolation,
 	pick:          [3]int,
 	ok:            bool,
@@ -690,21 +740,22 @@ USD_PICK := [Usd_Interpolation][3]int {
 	.Vertex       = {0, 0, 1},
 }
 
-// A primvar read into `values` and `indices`, which it refers to.
+// A primvar's shape (its interpolation and how many elements it has)
+// without its values, for planning a mesh.
 @(private = "file")
-primvar :: proc(b: ^Usd_Builder, p: Usd_Prim, name: string, default_interpolation: Usd_Interpolation, values: ^[dynamic]f32, indices: ^[dynamic]i64) -> (pv: Usd_Primvar) {
+primvar_shape :: proc(b: ^Usd_Builder, p: Usd_Prim, name: string, default_interpolation: Usd_Interpolation) -> (pv: Usd_Primvar) {
 	l := b.l
 	token := find_token(b, name)
 	rep, ok := value_token(b, p, token)
 	if !ok {
 		return
 	}
-	comps, fok := usd_floats(l, rep, values)
+	comps, n, fok := usd_floats_count(l, rep)
 	if !fok {
 		return
 	}
-	pv.values = values[:]
 	pv.components = comps
+	pv.count = n
 	pv.interpolation = default_interpolation
 	// The interpolation is the strongest opinion among the property's specs.
 	for s in b.sources[p.first:][:p.count] {
@@ -727,10 +778,35 @@ primvar :: proc(b: ^Usd_Builder, p: Usd_Prim, name: string, default_interpolatio
 			break
 		}
 	}
+	if irep, has := value_token(b, p, find_token(b, strings.concatenate({name, ":indices"}, context.temp_allocator))); has {
+		if count, iok := usd_ints_count(l, irep); iok && count > 0 {
+			pv.count = count
+		}
+	}
+	pv.pick = USD_PICK[pv.interpolation]
+	pv.ok = true
+	return
+}
+
+// A primvar read into `values` and `indices`, which it refers to.
+@(private = "file")
+primvar :: proc(b: ^Usd_Builder, p: Usd_Prim, name: string, default_interpolation: Usd_Interpolation, values: ^[dynamic]f32, indices: ^[dynamic]i64) -> (pv: Usd_Primvar) {
+	l := b.l
+	pv = primvar_shape(b, p, name, default_interpolation)
+	if !pv.ok {
+		return
+	}
+	pv.ok = false
+	rep, _ := value_token(b, p, find_token(b, name))
+	if _, fok := usd_floats(l, rep, values); !fok {
+		return
+	}
+	pv.values = values[:]
 	if irep, has := value_token(b, p, find_token(b, strings.concatenate({name, ":indices"}, context.temp_allocator))); has && usd_ints(l, irep, indices) {
 		pv.indices = indices[:]
 	}
-	pv.pick = USD_PICK[pv.interpolation]
+	// As read: what its values and indices came to.
+	pv.count = len(pv.indices) if len(pv.indices) > 0 else (len(pv.values) / pv.components if pv.components > 0 else 0)
 	pv.ok = true
 	return
 }
@@ -749,7 +825,7 @@ fit_interpolation :: proc(b: ^Usd_Builder, pv: ^Usd_Primvar, what: string, faces
 	if !pv.ok || pv.components == 0 {
 		return
 	}
-	n := len(pv.indices) if len(pv.indices) > 0 else len(pv.values) / pv.components
+	n := pv.count
 	want := [Usd_Interpolation]int {
 		.Constant     = 1,
 		.Uniform      = faces,
@@ -792,17 +868,15 @@ primvar_at :: #force_inline proc "contextless" (pv: ^Usd_Primvar, face, corner, 
 }
 
 // A Mesh prim's `Model_Mesh` (a primitive per bound subset): its geometry
-// built once for every instance with the same geometry specs.
+// built once for every instance with the same geometry specs. A mesh met
+// first is planned here: its primitives are listed, with geometries that
+// fill_mesh fills, and what it takes of the vertex and index tables is
+// counted from its arrays' lengths and its faces' counts.
 @(private = "file")
 build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 	l := b.l
 	// The subsets: composed children typed GeomSubset of family materialBind.
-	Subset :: struct {
-		faces:    []i64,
-		material: i32,
-		key:      i32,
-	}
-	subsets := make([dynamic]Subset, context.temp_allocator)
+	subsets := make([dynamic]Usd_Subset, context.temp_allocator)
 	names := make([dynamic]u32, context.temp_allocator)
 	for s in b.sources[p.first:][:p.count] {
 		rep, ok := usd_field(l, l.paths[s].spec, .Prim_Children)
@@ -836,7 +910,7 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 		if mat, has := target_or_none(b, sp); has {
 			material = mat
 		}
-		append(&subsets, Subset{faces = slice.clone(b.ints[:], context.temp_allocator), material = material, key = property(b, sp, b.names[.Indices])})
+		append(&subsets, Usd_Subset{faces = slice.clone(b.ints[:], context.temp_allocator), material = material, key = property(b, sp, b.names[.Indices])})
 	}
 
 	// The geometry's identity: the specs of everything it is built from.
@@ -893,37 +967,38 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 	if !ok {
 		return -1
 	}
-	if _, pok := usd_floats(l, rep, &ms.points); !pok || len(ms.points) % 3 != 0 {
+	comps, n, pok := usd_floats_count(l, rep)
+	if !pok || comps * n % 3 != 0 {
 		return -1
 	}
-	points := slice.reinterpret([]Vec3, ms.points[:])
-	counts, corners: []i64
+	points := comps * n / 3
+	counts: []i64
+	corners: int
 	if rep, ok = value(b, p, .Face_Vertex_Counts); ok && usd_ints(l, rep, &ms.counts) {
 		counts = ms.counts[:]
 	}
-	if rep, ok = value(b, p, .Face_Vertex_Indices); ok && usd_ints(l, rep, &ms.corners) {
-		corners = ms.corners[:]
+	if rep, ok = value(b, p, .Face_Vertex_Indices); ok {
+		corners = usd_ints_count(l, rep) or_else 0
 	}
-	left_handed := false
-	if rep, ok = value(b, p, .Orientation); ok {
-		left_handed = (usd_string(l, rep) or_else "") == "leftHanded"
-	}
-	normals := primvar(b, p, "primvars:normals", .Vertex, &ms.normals, &ms.normal_indices)
+	normals := primvar_shape(b, p, "primvars:normals", .Vertex)
 	if !normals.ok {
-		normals = primvar(b, p, "normals", .Vertex, &ms.normals, &ms.normal_indices)
+		normals = primvar_shape(b, p, "normals", .Vertex)
 	}
-	st := primvar(b, p, st_name, .Face_Varying, &ms.st, &ms.st_indices)
-	fit_interpolation(b, &normals, "normals", len(counts), len(points), len(corners))
-	fit_interpolation(b, &st, "texture coordinates", len(counts), len(points), len(corners))
+	st := primvar_shape(b, p, st_name, .Face_Varying)
+	fit_interpolation(b, &normals, "normals", len(counts), points, corners)
+	fit_interpolation(b, &st, "texture coordinates", len(counts), points, corners)
 
 	// Faces: each its first corner, and its part: its subset's, or the
 	// last part (the faces in no subset). A face with fewer than three
-	// corners, corners past the indices, or one naming a point that is not
-	// there is left out (part -1).
+	// corners or corners past the indices is left out (part -1), and
+	// fill_mesh leaves out those that name a point that is not there.
 	parts := len(subsets) + 1
-	table_grow_non_zero(&ms.face_first, len(counts) + 1)
-	table_grow_non_zero(&ms.face_part, len(counts))
-	face_first, face_part := ms.face_first[:], ms.face_part[:]
+	part_faces := make([]int, parts, context.temp_allocator)
+	face_first, _ := scratch_slice(int, len(counts) + 1)
+	face_part, _ := scratch_slice(i32, len(counts))
+	if len(face_first) != len(counts) + 1 || len(face_part) != len(counts) {
+		return -1
+	}
 	slice.fill(face_part, i32(len(subsets)))
 	for s, si in subsets {
 		for f in s.faces {
@@ -933,13 +1008,120 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 		}
 	}
 	face_first[0] = 0
+	tris, used: int
+	for c, f in counts {
+		step := int(clamp(c, 0, i64(corners + 1 - face_first[f])))
+		face_first[f + 1] = face_first[f] + step
+		if step < 3 || face_first[f + 1] > corners {
+			face_part[f] = -1
+			continue
+		}
+		part_faces[face_part[f]] += 1
+		tris += step - 2
+		used += step
+	}
+	if !budget_take_wide(&l.budget, .Gltf_Values, i128(tris) * 3 * 10) {
+		return -1
+	}
+
+	// A primitive per part with faces, its geometry listed for fill_mesh.
+	geos := b.geos
+	with_faces := 0
+	for pi in 0 ..< parts {
+		if part_faces[pi] == 0 {
+			continue
+		}
+		with_faces += 1
+		generation_take(&geos.generation)
+		append(&geos.list, Geometry{mode = .Triangles})
+		mat := subsets[pi].material if pi < len(subsets) else binding
+		material, material_id := material_of(b, p, mat)
+		if double_sided {
+			material.side = .Double
+		}
+		at_prim := len(b.m.primitives)
+		table_grow_non_zero(&b.m.primitives, at_prim + 1)
+		b.m.primitives[at_prim] = {geometry = Geometry_Id(len(geos.list)), material = material, material_id = material_id}
+		append(&b.prim_part, i32(pi))
+	}
+
+	// The vertices are at most the faces' corners; where the normals and
+	// the texture coordinates are each one a point (or one for all), a part
+	// has at most a vertex per point.
+	by_point :: proc(pv: Usd_Primvar) -> bool {
+		return !pv.ok || pv.interpolation == .Vertex || pv.interpolation == .Constant
+	}
+	room := used
+	if by_point(normals) && by_point(st) {
+		room = min(room, with_faces * points)
+	}
+	b.room.vertices += room
+	b.room.indices += 3 * tris
+	append(&b.jobs, Usd_Mesh_Job {
+		sources    = slice.clone(b.sources[p.first:][:p.count], context.temp_allocator),
+		subsets    = subsets[:],
+		face_first = face_first,
+		face_part  = face_part,
+		corners    = corners,
+		st_name    = st_name,
+		first_prim = first_prim,
+		prim_count = u32(len(b.m.primitives)) - first_prim,
+		vertices   = room,
+	})
+	append(&b.m.meshes, Model_Mesh{first_primitive = first_prim, primitive_count = u32(len(b.m.primitives)) - first_prim})
+	b.meshes[key] = i32(len(b.m.meshes) - 1)
+	return i32(len(b.m.meshes) - 1)
+}
+
+// Fills a planned mesh: its vertices and indices into the shared tables,
+// and the geometries of its primitives. One whose arrays do not read is
+// left with empty geometries.
+@(private = "file")
+fill_mesh :: proc(b: ^Usd_Builder, job: ^Usd_Mesh_Job) {
+	l := b.l
+	first_source := len(b.sources)
+	append(&b.sources, ..job.sources)
+	defer resize(&b.sources, first_source)
+	p := Usd_Prim{first_source, len(job.sources)}
+	subsets := job.subsets
+
+	ms := &b.mesh
+	rep, ok := value(b, p, .Points)
+	if !ok {
+		return
+	}
+	if _, pok := usd_floats(l, rep, &ms.points); !pok || len(ms.points) % 3 != 0 {
+		return
+	}
+	points := slice.reinterpret([]Vec3, ms.points[:])
+	corners: []i64
+	if rep, ok = value(b, p, .Face_Vertex_Indices); ok && usd_ints(l, rep, &ms.corners) {
+		corners = ms.corners[:]
+	}
+	if len(corners) != job.corners {
+		return // not the indices its faces were planned over
+	}
+	face_first, face_part := job.face_first, job.face_part
+	faces := len(face_part)
+	left_handed := false
+	if rep, ok = value(b, p, .Orientation); ok {
+		left_handed = (usd_string(l, rep) or_else "") == "leftHanded"
+	}
+	normals := primvar(b, p, "primvars:normals", .Vertex, &ms.normals, &ms.normal_indices)
+	if !normals.ok {
+		normals = primvar(b, p, "normals", .Vertex, &ms.normals, &ms.normal_indices)
+	}
+	st := primvar(b, p, job.st_name, .Face_Varying, &ms.st, &ms.st_indices)
+	fit_interpolation(b, &normals, "normals", faces, len(points), len(corners))
+	fit_interpolation(b, &st, "texture coordinates", faces, len(points), len(corners))
+
+	// A face naming a point that is not there is left out (part -1), as
+	// one with too few corners was.
+	parts := len(subsets) + 1
 	tris: int
 	most := 0
-	for c, f in counts {
-		step := int(clamp(c, 0, i64(len(corners) + 1 - face_first[f])))
-		face_first[f + 1] = face_first[f] + step
-		if step < 3 || face_first[f + 1] > len(corners) {
-			face_part[f] = -1
+	for f in 0 ..< faces {
+		if face_part[f] < 0 {
 			continue
 		}
 		for point in corners[face_first[f]:face_first[f + 1]] {
@@ -949,15 +1131,13 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 			}
 		}
 		if face_part[f] >= 0 {
+			step := face_first[f + 1] - face_first[f]
 			tris += step - 2
 			most = max(most, step)
 		}
 	}
-	if face_first[len(counts)] > len(corners) {
+	if face_first[faces] > len(corners) {
 		warn(b, "a USD mesh has fewer face vertex indices than its counts ask for; the rest is left out")
-	}
-	if !budget_take_wide(&l.budget, .Gltf_Values, i128(tris) * 3 * 10) {
-		return -1
 	}
 
 	// Normals unit length, once a value; smooth ones where the mesh has
@@ -978,7 +1158,7 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 		clear(&ms.smooth)
 		table_grow(&ms.smooth, len(points))
 		smooth := ms.smooth[:]
-		for f in 0 ..< len(counts) {
+		for f in 0 ..< faces {
 			if face_part[f] < 0 {
 				continue
 			}
@@ -1008,7 +1188,7 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 	// most the kept faces' corners.
 	part_first := make([]int, parts + 1, context.temp_allocator)
 	used := 0
-	for f in 0 ..< len(counts) {
+	for f in 0 ..< faces {
 		if pi := face_part[f]; pi >= 0 {
 			part_first[pi + 1] += 1
 			used += face_first[f + 1] - face_first[f]
@@ -1019,7 +1199,7 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 	}
 	next := slice.clone(part_first[:parts], context.temp_allocator)
 	table_grow_non_zero(&ms.part_faces, part_first[parts])
-	for f in 0 ..< len(counts) {
+	for f in 0 ..< faces {
 		if pi := face_part[f]; pi >= 0 {
 			ms.part_faces[next[pi]] = i32(f)
 			next[pi] += 1
@@ -1028,10 +1208,12 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 
 	// Each part's vertices and indices straight into the shared tables, a
 	// vertex per point with its normal and texture coordinates (a point's
-	// corners alike share one), its triangles fanned from its faces.
+	// corners alike share one), its triangles fanned from its faces. The
+	// tables have the room the mesh was planned; vertices past it (values
+	// that equal nothing, NaN, make one a corner) grow the table.
 	geos := b.geos
 	mesh_vertex, mesh_index := len(geos.vertices), len(geos.indices)
-	table_grow_non_zero(&geos.vertices, mesh_vertex + used)
+	table_grow_non_zero(&geos.vertices, mesh_vertex + job.vertices)
 	table_grow_non_zero(&geos.indices, mesh_index + 3 * tris)
 	vertices := geos.vertices[mesh_vertex:]
 	indices := geos.indices[mesh_index:]
@@ -1041,10 +1223,8 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 	point_vertex, vertex_next, face_vertices := ms.point_vertex[:], ms.vertex_next[:], ms.face_vertices[:]
 	slice.fill(point_vertex, -1)
 	at, ii := 0, 0
-	for pi in 0 ..< parts {
-		if part_first[pi] == part_first[pi + 1] {
-			continue
-		}
+	for k in 0 ..< job.prim_count {
+		pi := int(b.prim_part[job.first_prim + k])
 		base, base_index := at, ii
 		for f in ms.part_faces[part_first[pi]:part_first[pi + 1]] {
 			f := int(f)
@@ -1062,6 +1242,10 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 				}
 				if id < base {
 					id = at
+					if at == len(vertices) {
+						table_grow_non_zero(&geos.vertices, mesh_vertex + used)
+						vertices = geos.vertices[mesh_vertex:]
+					}
 					vertices[at] = v
 					vertex_next[at], point_vertex[point] = point_vertex[point], i32(at)
 					at += 1
@@ -1077,21 +1261,9 @@ build_mesh :: proc(b: ^Usd_Builder, p: Usd_Prim, binding: i32) -> i32 {
 				ii += 3
 			}
 		}
-		geometry := geometry_list(geos, {first_vertex = u32(mesh_vertex + base), vertex_count = u32(at - base), first_index = u32(mesh_index + base_index), index_count = u32(ii - base_index), mode = .Triangles})
-		mat := subsets[pi].material if pi < len(subsets) else binding
-		material, material_id := material_of(b, p, mat)
-		if double_sided {
-			material.side = .Double
-		}
-		at_prim := len(b.m.primitives)
-		table_grow_non_zero(&b.m.primitives, at_prim + 1)
-		b.m.primitives[at_prim] = {geometry = geometry, material = material, material_id = material_id}
-		append(&b.prim_part, i32(pi))
+		geometry_set(geos, b.m.primitives[job.first_prim + k].geometry, {first_vertex = u32(mesh_vertex + base), vertex_count = u32(at - base), first_index = u32(mesh_index + base_index), index_count = u32(ii - base_index), mode = .Triangles})
 	}
 	non_zero_resize(&geos.vertices, mesh_vertex + at)
-	append(&b.m.meshes, Model_Mesh{first_primitive = first_prim, primitive_count = u32(len(b.m.primitives)) - first_prim})
-	b.meshes[key] = i32(len(b.m.meshes) - 1)
-	return i32(len(b.m.meshes) - 1)
 }
 
 @(private = "file")
@@ -1358,19 +1530,20 @@ channel_texture :: proc(b: ^Usd_Builder, id: Texture_Id, channel: string, reads:
 	if derived, ok := b.channels[key]; ok {
 		return derived
 	}
-	src, _ := texture_get(b.textures, id)
-	if src.hdr {
+	src, staged := texture_stage_get(&b.staged, id)
+	if !staged || src.pixels == nil {
+		return id // an HDR image
+	}
+	n := src.width * src.height
+	grey, err := scratch_slice([4]u8, n)
+	if err != nil {
 		return id
 	}
-	// Straight into the copy's level 0, read after the table grows.
-	grey := texture_grow(&b.textures.texels, int(src.width), int(src.height))
-	n := int(src.width * src.height)
-	to := b.textures.texels[grey.first_texel:][:n]
-	for texel, i in b.textures.texels[src.mips[0]:][:n] {
+	for texel, i in slice.reinterpret([][4]u8, src.pixels[:n * 4]) {
 		v := texel[c]
-		to[i] = {v, v, v, 255}
+		grey[i] = {v, v, v, 255}
 	}
-	derived := texture_finish(b.textures, &grey)
+	derived := texture_stage_pixels(&b.staged, slice.reinterpret([]u8, grey), src.width, src.height)
 	b.channels[key] = derived
 	return derived
 }
@@ -1379,7 +1552,7 @@ channel_texture :: proc(b: ^Usd_Builder, id: Texture_Id, channel: string, reads:
 // layer.
 @(private = "file")
 image :: proc(b: ^Usd_Builder, asset: string) -> Texture_Id {
-	if b.textures == nil || asset == "" {
+	if b.staged.t == nil || asset == "" {
 		return 0
 	}
 	if id, ok := b.images[asset]; ok {
@@ -1390,23 +1563,19 @@ image :: proc(b: ^Usd_Builder, asset: string) -> Texture_Id {
 		path = path[2:]
 	}
 	data: []u8
-	owned := false
 	if b.zip.bytes != nil {
 		if e, ok := zip_find(&b.zip, path); ok && budget_take(&b.l.budget, .Gltf_Buffer_Bytes, e.size) {
 			data, _ = zip_extract(&b.zip, e)
 		}
 	} else {
 		full := strings.concatenate({b.base_dir, "/", path}, context.temp_allocator) if b.base_dir != "" else path
-		if bytes, err := os.read_entire_file(full, context.allocator); err == nil {
-			data, owned = bytes, true
+		if bytes, err := os.read_entire_file(full, context.temp_allocator); err == nil {
+			data = bytes
 		}
-	}
-	defer if owned {
-		delete(data)
 	}
 	id: Texture_Id
 	if data != nil && budget_take(&b.l.budget, .Image_Pixels, texture_pixels(data)) {
-		id, _ = texture_decode(b.textures, data)
+		id = texture_stage_decode(&b.staged, data)
 	}
 	if id == 0 {
 		warn(b, fmt.tprintf("texture %q could not be read", asset))

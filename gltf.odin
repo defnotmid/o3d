@@ -8,6 +8,7 @@ import "core:math/linalg"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import work "deps:oplat/work"
 
 // glTF 2.0 / GLB import: `gltf_read` (gltf_read.odin) reads the file, and
 // this builds meshes, metallic-roughness PBR materials and textures, a
@@ -57,6 +58,8 @@ Gltf_Error :: enum u8 {
 	Invalid_Compression,
 	// A `Max` limit (limits.odin) was passed; `Model.warnings` says which.
 	Limit,
+	// The load's thread was told to stop (oplat's work.stopped()).
+	Stopped,
 }
 
 @(rodata)
@@ -77,6 +80,7 @@ GLTF_ERROR_TEXT := [Gltf_Error]string {
 	.Unsupported_Extension = "requires an unsupported glTF extension",
 	.Invalid_Compression   = "compressed data that does not decode",
 	.Limit                 = "too large to read (a limit was reached)",
+	.Stopped               = "the load was stopped",
 }
 
 Animation_Path :: enum u8 {
@@ -411,11 +415,11 @@ model_destroy :: proc(m: ^Model) {
 // and `Textures` tables; `err` says why not (GLTF_ERROR_TEXT). `limits`
 // bounds the work (nil: DEFAULT_LIMITS).
 gltf_load :: proc(path: string, geos: ^Geometries, textures: ^Textures = nil, limits: ^Limits = nil) -> (m: Model, err: Gltf_Error) {
-	bytes, read_err := os.read_entire_file(path, context.allocator)
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	bytes, read_err := os.read_entire_file(path, context.temp_allocator)
 	if read_err != nil {
 		return {}, .Io if os.exists(path) else .File_Not_Found
 	}
-	defer delete(bytes)
 	slash := max(strings.last_index_byte(path, '/'), strings.last_index_byte(path, '\\'))
 	return gltf_parse(bytes, geos, textures, path[:slash] if slash >= 0 else "", limits)
 }
@@ -440,7 +444,23 @@ gltf_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, ba
 	case:
 		return {}, err
 	}
-	m = build_model(&doc, geos, textures, base_dir)
+	mark := geometry_mark(geos)
+	texels, hdr_texels, images: int
+	if textures != nil {
+		texels, hdr_texels, images = len(textures.texels), len(textures.hdr_texels), len(textures.list)
+	}
+	if m = build_model(&doc, geos, textures, base_dir); work.stopped() {
+		// Stopped part way, or with images a stopped decoder left out: the
+		// tables are left as they were.
+		model_destroy(&m)
+		geometry_rewind(geos, mark)
+		if textures != nil {
+			non_zero_resize(&textures.texels, texels)
+			non_zero_resize(&textures.hdr_texels, hdr_texels)
+			non_zero_resize(&textures.list, images)
+		}
+		return {}, .Stopped
+	}
 	budget_warn(&doc.budget, &m.warnings)
 	return m, .None
 }
@@ -778,11 +798,35 @@ trs_of :: proc "contextless" (mt: Mat4) -> (t: Vec3, r: linalg.Quaternionf32, s:
 
 @(private = "file")
 build_model :: proc(doc: ^Gltf_Document, geos: ^Geometries, textures: ^Textures, base_dir: string) -> (m: Model) {
-	// 1. Decode images into `textures` once per glTF image.
+	// 1. Decode images into `textures` once per glTF image, the tables
+	// grown once to what the images will take (those past the budget left
+	// out). A stopped build returns what it has (gltf_parse rewinds it).
 	img_ids := make([]Texture_Id, len(doc.images), context.temp_allocator)
 	if textures != nil {
-		for i in 0 ..< len(doc.images) {
-			img_ids[i] = load_gltf_image(doc, textures, i, base_dir, &m.warnings)
+		images := make([][]u8, len(doc.images), context.temp_allocator)
+		budget := doc.budget
+		texels, hdr_texels, count: int
+		for &data, i in images {
+			data = gltf_image_bytes(doc, i, base_dir)
+			if data != nil && budget_take(&budget, .Image_Pixels, texture_pixels(data)) {
+				t, h := texture_room(data)
+				texels, hdr_texels, count = texels + t, hdr_texels + h, count + 1
+			}
+		}
+		table_reserve(&textures.texels, texels)
+		table_reserve(&textures.hdr_texels, hdr_texels)
+		table_reserve(&textures.list, count)
+		for data, i in images {
+			if work.stopped() {
+				return
+			}
+			if data == nil || !budget_take(&doc.budget, .Image_Pixels, texture_pixels(data)) {
+				continue
+			}
+			ok: bool
+			if img_ids[i], ok = texture_decode(textures, data); !ok {
+				append(&m.warnings, strings.clone(fmt.tprintf("glTF image %d could not be decoded", i)))
+			}
 		}
 	}
 
@@ -821,6 +865,31 @@ build_model :: proc(doc: ^Gltf_Document, geos: ^Geometries, textures: ^Textures,
 	}
 	warn_unread_extensions(doc, &m.warnings)
 	reserve(&m.meshes, len(doc.meshes))
+	// What the primitives add to the tables, counted as they will be built
+	// (those past the budget left out), so each table grows once.
+	{
+		budget := doc.budget
+		vertices, indices, skin, morphs, primitives: int
+		for gm in doc.meshes {
+			for &gp in doc.primitives[gm.primitives.first:][:gm.primitives.count] {
+				shape := primitive_shape(doc, &gp) or_continue
+				if !budget_take_wide(&budget, .Gltf_Values, shape.values) {
+					continue
+				}
+				vertices += shape.vcount
+				indices += shape.icount if gp.indices >= 0 else shape.vcount
+				skin += shape.vcount if shape.has_skin else 0
+				morphs += shape.vcount * shape.targets
+				primitives += 1
+			}
+		}
+		table_reserve(&geos.vertices, vertices)
+		table_reserve(&geos.indices, indices)
+		table_reserve(&geos.skin_vertices, skin)
+		table_reserve(&geos.morph_deltas, morphs)
+		table_reserve(&geos.list, primitives)
+		table_reserve(&m.primitives, primitives)
+	}
 	scratch := Build_Scratch{
 		verts   = make([dynamic]Vertex, context.temp_allocator),
 		skin    = make([dynamic]Skin_Vertex, context.temp_allocator),
@@ -838,6 +907,9 @@ build_model :: proc(doc: ^Gltf_Document, geos: ^Geometries, textures: ^Textures,
 		for &gp in doc.primitives[gm.primitives.first:][:gm.primitives.count] {
 			if gp.mode != 4 {
 				continue
+			}
+			if work.stopped() {
+				return
 			}
 			max_targets = max(max_targets, int(gp.targets.count))
 			geo_id, has_normals, has_skin, has_color := build_primitive(doc, geos, &gp, &scratch)
@@ -960,50 +1032,64 @@ warn_unread_extensions :: proc(doc: ^Gltf_Document, warnings: ^[dynamic]string) 
 	}
 }
 
-// An image's texture (0: none): from its buffer view, a data: URI, or a
-// file beside the glTF.
+// An image's bytes (nil: none): its buffer view, a data: URI decoded, or
+// a file beside the glTF read, the last two into temporary memory.
 @(private = "file")
-load_gltf_image :: proc(doc: ^Gltf_Document, t: ^Textures, i: int, base_dir: string, warnings: ^[dynamic]string) -> Texture_Id {
+gltf_image_bytes :: proc(doc: ^Gltf_Document, i: int, base_dir: string) -> []u8 {
 	img := doc.images[i]
-	data, owned: []u8
-	defer delete(owned)
 	if img.view >= 0 {
 		v := doc.views[img.view]
 		if buf := doc.buffers[v.buffer]; buf != nil && v.length > 0 {
-			data = buf[v.offset:][:v.length]
+			return buf[v.offset:][:v.length]
 		}
 	}
-	if data == nil && len(img.uri) > 0 {
-		if strings.has_prefix(img.uri, "data:") {
-			comma := strings.index_byte(img.uri, ',')
-			if comma < 0 {
-				return 0
-			}
-			decoded, err := base64.decode(img.uri[comma + 1:], allocator = context.temp_allocator)
-			if err != nil {
-				return 0
-			}
-			data = decoded
-		} else {
-			read_err: os.Error
-			data, read_err = os.read_entire_file(gltf_resolve(base_dir, img.uri, context.temp_allocator), context.allocator)
-			if read_err != nil {
-				return 0
-			}
-			owned = data
+	if len(img.uri) == 0 {
+		return nil
+	}
+	if strings.has_prefix(img.uri, "data:") {
+		comma := strings.index_byte(img.uri, ',')
+		if comma < 0 {
+			return nil
 		}
+		decoded, err := base64.decode(img.uri[comma + 1:], allocator = context.temp_allocator)
+		return decoded if err == nil else nil
 	}
-	if data == nil {
-		return 0
+	data, err := os.read_entire_file(gltf_resolve(base_dir, img.uri, context.temp_allocator), context.temp_allocator)
+	return data if err == nil else nil
+}
+
+// What a primitive is built from, by its accessors' counts.
+@(private = "file")
+Primitive_Shape :: struct {
+	vcount, icount, targets, color_comps:              int,
+	has_normals, has_uv, has_uv1, has_skin, has_color: bool,
+	// The values it unpacks (counts come from the file, so in i128).
+	values:                                            i128,
+}
+
+// A primitive's shape (false: not one that is drawn: not triangles, or
+// without positions).
+@(private = "file")
+primitive_shape :: proc(doc: ^Gltf_Document, prim: ^Gltf_Primitive) -> (s: Primitive_Shape, drawn: bool) {
+	if prim.mode != 4 || prim.position < 0 || doc.accessors[prim.position].count == 0 {
+		return
 	}
-	if !budget_take(&doc.budget, .Image_Pixels, texture_pixels(data)) {
-		return 0
+	vcount := doc.accessors[prim.position].count
+	count_of :: proc(doc: ^Gltf_Document, acc: i32, vcount: int) -> bool {
+		return acc >= 0 && doc.accessors[acc].count == vcount
 	}
-	id, ok := texture_decode(t, data)
-	if !ok {
-		append(warnings, strings.clone(fmt.tprintf("glTF image %d could not be decoded", i)))
-	}
-	return id
+	s.vcount = vcount
+	s.has_normals = count_of(doc, prim.normal, vcount)
+	s.has_uv = count_of(doc, prim.texcoord[0], vcount)
+	s.has_uv1 = count_of(doc, prim.texcoord[1], vcount)
+	s.has_skin = count_of(doc, prim.joints, vcount) && count_of(doc, prim.weights, vcount)
+	s.color_comps = type_components(doc.accessors[prim.color].type) if prim.color >= 0 else 0
+	s.has_color = count_of(doc, prim.color, vcount) && (s.color_comps == 3 || s.color_comps == 4)
+	s.targets = int(prim.targets.count)
+	s.icount = doc.accessors[prim.indices].count if prim.indices >= 0 else 0
+	per_vertex := 3 + (3 if s.has_normals else 0) + (2 if s.has_uv else 0) + (2 if s.has_uv1 else 0) + (s.color_comps if s.has_color else 0) + (8 if s.has_skin else 0) + 14 * s.targets
+	s.values = i128(vcount) * i128(per_vertex) + i128(s.icount)
+	return s, true
 }
 
 @(private = "file")
@@ -1029,27 +1115,16 @@ unpack_floats_to :: proc(doc: ^Gltf_Document, acc: i32, out: ^[dynamic]f32, n: i
 // colour by).
 @(private = "file")
 build_primitive :: proc(doc: ^Gltf_Document, geos: ^Geometries, prim: ^Gltf_Primitive, s: ^Build_Scratch) -> (id: Geometry_Id, has_normals, has_skin, has_color: bool) {
-	if prim.position < 0 || doc.accessors[prim.position].count == 0 {
+	shape, drawn := primitive_shape(doc, prim)
+	if !drawn || !budget_take_wide(&doc.budget, .Gltf_Values, shape.values) {
 		return 0, false, false, false
 	}
-	vcount := doc.accessors[prim.position].count
+	vcount, icount, color_comps := shape.vcount, shape.icount, shape.color_comps
+	has_uv, has_uv1 := shape.has_uv, shape.has_uv1
+	has_normals, has_skin, has_color = shape.has_normals, shape.has_skin, shape.has_color
+	targets := doc.targets[prim.targets.first:][:prim.targets.count]
 	count_of :: proc(doc: ^Gltf_Document, acc: i32, vcount: int) -> bool {
 		return acc >= 0 && doc.accessors[acc].count == vcount
-	}
-	has_normals = count_of(doc, prim.normal, vcount)
-	has_uv := count_of(doc, prim.texcoord[0], vcount)
-	has_uv1 := count_of(doc, prim.texcoord[1], vcount)
-	has_skin = count_of(doc, prim.joints, vcount) && count_of(doc, prim.weights, vcount)
-	color_comps := type_components(doc.accessors[prim.color].type) if prim.color >= 0 else 0
-	has_color = count_of(doc, prim.color, vcount) && (color_comps == 3 || color_comps == 4)
-	targets := doc.targets[prim.targets.first:][:prim.targets.count]
-	icount := doc.accessors[prim.indices].count if prim.indices >= 0 else 0
-
-	// What this primitive unpacks, counted before any of it is (counts come
-	// from the file, so in i128).
-	per_vertex := 3 + (3 if has_normals else 0) + (2 if has_uv else 0) + (2 if has_uv1 else 0) + (color_comps if has_color else 0) + (8 if has_skin else 0) + 14 * len(targets)
-	if !budget_take_wide(&doc.budget, .Gltf_Values, i128(vcount) * i128(per_vertex) + i128(icount)) {
-		return 0, false, false, false
 	}
 
 	verts, floats := &s.verts, &s.floats

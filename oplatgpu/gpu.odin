@@ -209,9 +209,9 @@ GPU :: struct {
 	use:       Use,
 	retired:   [dynamic]Retired,
 
+	// The staging slab of the upload being recorded (0: none): made for
+	// it, and retired when it is submitted.
 	upload_slab:        gpu.Slab,
-	upload_gpu:         gpu.Gpu_Ptr,
-	upload_capacity:    u32,
 	upload_tex_scratch: [dynamic]gpu.Texture,
 	readback_slab:      gpu.Slab,
 	readback_gpu:       gpu.Gpu_Ptr,

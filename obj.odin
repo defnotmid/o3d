@@ -42,6 +42,7 @@ import "core:math/linalg"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import work "deps:oplat/work"
 
 Obj_Error :: enum u8 {
 	None,
@@ -50,6 +51,8 @@ Obj_Error :: enum u8 {
 	Io,
 	Invalid_Obj,
 	No_Geometry,
+	// The load's thread was told to stop (oplat's work.stopped()).
+	Stopped,
 }
 
 OBJ_ERROR_TEXT := [Obj_Error]string {
@@ -59,6 +62,7 @@ OBJ_ERROR_TEXT := [Obj_Error]string {
 	.Io             = "I/O error reading file",
 	.Invalid_Obj    = "invalid Wavefront OBJ data",
 	.No_Geometry    = "OBJ contains no valid triangle faces",
+	.Stopped        = "the load was stopped",
 }
 
 // Dispatches by file extension (`.glb`, `.gltf`, `.3mf`, `.obj`, `.usdz`, `.usdc`, case-insensitive)
@@ -100,11 +104,11 @@ obj_load :: proc(path: string, geos: ^Geometries, textures: ^Textures = nil) -> 
 	if !os.exists(path) {
 		return {}, .File_Not_Found
 	}
-	bytes, read_err := os.read_entire_file(path, context.allocator)
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	bytes, read_err := os.read_entire_file(path, context.temp_allocator)
 	if read_err != nil {
 		return {}, .Io
 	}
-	defer delete(bytes)
 	slash := max(strings.last_index_byte(path, '/'), strings.last_index_byte(path, '\\'))
 	base_dir := path[:slash] if slash >= 0 else ""
 	return obj_parse(bytes, geos, textures, base_dir)
@@ -128,11 +132,18 @@ obj_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 	mtls := make([dynamic]Obj_Mtl, 0, 16, context.temp_allocator)
 	groups := make([dynamic]Obj_Group, 0, 8, context.temp_allocator)
 
+	// The model's images and meshes, added to the tables once all are known.
+	images := texture_stage(textures)
+	meshes := geometry_stage(geos)
+
 	cur_group := -1
 	cur_mtl := -1
 
 	src := string(bytes)
-	for len(src) > 0 {
+	for lines := 0; len(src) > 0; lines += 1 {
+		if lines & 0xfff == 0 && work.stopped() {
+			return {}, .Stopped
+		}
 		nl := strings.index_byte(src, '\n')
 		line := src[:nl] if nl >= 0 else src
 		src = src[nl + 1:] if nl >= 0 else ""
@@ -198,7 +209,7 @@ obj_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 				mtl_path := strings.concatenate({base_dir, "/", mtl_rel}, context.temp_allocator) if len(base_dir) > 0 else mtl_rel
 				if os.exists(mtl_path) {
 					if mtl_bytes, merr := os.read_entire_file(mtl_path, context.temp_allocator); merr == nil {
-						obj_parse_mtl(string(mtl_bytes), &mtls, textures, base_dir)
+						obj_parse_mtl(string(mtl_bytes), &mtls, &images, base_dir)
 					}
 				}
 			}
@@ -269,7 +280,11 @@ obj_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 				continue
 			}
 			base_mat := mtls[s.mtl_idx].mat if s.mtl_idx >= 0 && s.mtl_idx < len(mtls) else MATERIAL_DEFAULT
-			geo_id, out_mat := obj_build_primitive(geos, textures, positions[:], vcolors[:], has_vcolor[:], uvs[:], normals[:], s.corners[:], base_mat)
+			if work.stopped() {
+				model_destroy(&m)
+				return {}, .Stopped
+			}
+			geo_id, out_mat := obj_build_primitive(&meshes, &images, positions[:], vcolors[:], has_vcolor[:], uvs[:], normals[:], s.corners[:], base_mat)
 			append(&m.primitives, Model_Primitive{
 				geometry    = geo_id,
 				material    = out_mat,
@@ -301,6 +316,8 @@ obj_parse :: proc(bytes: []u8, geos: ^Geometries, textures: ^Textures = nil, bas
 		model_destroy(&m)
 		return {}, .No_Geometry
 	}
+	geometry_stage_publish(&meshes)
+	texture_stage_publish(&images)
 	num_nodes := len(m.nodes)
 	resize(&m.scratch.translation, num_nodes)
 	resize(&m.scratch.rotation, num_nodes)
@@ -441,7 +458,7 @@ obj_parse_corner :: proc(tok: string, v_count, vt_count, vn_count: int) -> (c: O
 }
 
 @(private = "file")
-obj_parse_mtl :: proc(src_in: string, mtls: ^[dynamic]Obj_Mtl, textures: ^Textures, base_dir: string) {
+obj_parse_mtl :: proc(src_in: string, mtls: ^[dynamic]Obj_Mtl, images: ^Texture_Stage, base_dir: string) {
 	cur := -1
 	has_pr := false
 	src := src_in
@@ -524,11 +541,11 @@ obj_parse_mtl :: proc(src_in: string, mtls: ^[dynamic]Obj_Mtl, textures: ^Textur
 				}
 			}
 		case "map_Kd":
-			if tid := obj_load_tex(textures, base_dir, rest); tid != 0 {
+			if tid := obj_load_tex(images, base_dir, rest); tid != 0 {
 				m.color_map = tid
 			}
 		case "map_Ke":
-			if tid := obj_load_tex(textures, base_dir, rest); tid != 0 {
+			if tid := obj_load_tex(images, base_dir, rest); tid != 0 {
 				m.emissive_map = tid
 				if m.emissive == ({}) {
 					m.emissive = {1, 1, 1}
@@ -538,20 +555,20 @@ obj_parse_mtl :: proc(src_in: string, mtls: ^[dynamic]Obj_Mtl, textures: ^Textur
 				}
 			}
 		case "map_Bump", "bump", "norm":
-			if tid := obj_load_tex(textures, base_dir, rest); tid != 0 {
+			if tid := obj_load_tex(images, base_dir, rest); tid != 0 {
 				m.normal_map = tid
 			}
 		case "map_Pr", "map_Ns":
-			if tid := obj_load_tex(textures, base_dir, rest); tid != 0 {
+			if tid := obj_load_tex(images, base_dir, rest); tid != 0 {
 				m.roughness_map = tid
 			}
 		case "map_d":
-			if tid := obj_load_tex(textures, base_dir, rest); tid != 0 {
+			if tid := obj_load_tex(images, base_dir, rest); tid != 0 {
 				m.alpha_map = tid
 				m.flags += {.Transparent}
 			}
 		case "map_Pm":
-			if tid := obj_load_tex(textures, base_dir, rest); tid != 0 {
+			if tid := obj_load_tex(images, base_dir, rest); tid != 0 {
 				m.metalness_map = tid
 			}
 		}
@@ -559,8 +576,8 @@ obj_parse_mtl :: proc(src_in: string, mtls: ^[dynamic]Obj_Mtl, textures: ^Textur
 }
 
 @(private = "file")
-obj_load_tex :: proc(textures: ^Textures, base_dir, raw_rest: string) -> Texture_Id {
-	if textures == nil {
+obj_load_tex :: proc(images: ^Texture_Stage, base_dir, raw_rest: string) -> Texture_Id {
+	if images.t == nil {
 		return 0
 	}
 	// Skip optional MTL texture flags like `-bm 1.0` or `-s 1 1 1` and take the final path token.
@@ -577,14 +594,17 @@ obj_load_tex :: proc(textures: ^Textures, base_dir, raw_rest: string) -> Texture
 		}
 	}
 	path := strings.concatenate({base_dir, "/", last_tok}, context.temp_allocator) if len(base_dir) > 0 else last_tok
-	tid, ok := texture_load(textures, path)
-	return tid if ok else 0
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		return 0
+	}
+	return texture_stage_decode(images, data)
 }
 
 @(private = "file")
 obj_build_primitive :: proc(
-	geos: ^Geometries,
-	textures: ^Textures,
+	meshes: ^Geometry_Stage,
+	images: ^Texture_Stage,
 	positions: []Vec3,
 	vcolors: []Vec3,
 	has_vcolor: []bool,
@@ -693,7 +713,7 @@ obj_build_primitive :: proc(
 			p := palette[0]
 			mat.color = {f32(p[0]) / 255.0, f32(p[1]) / 255.0, f32(p[2]) / 255.0}
 			any_vcolor = false
-		} else if len(palette) > 1 && textures != nil {
+		} else if len(palette) > 1 && images.t != nil {
 			pw := len(palette)
 			pixels := make([]u8, pw * 4, context.temp_allocator)
 			for p, pi in palette {
@@ -703,7 +723,7 @@ obj_build_primitive :: proc(
 				pixels[pi * 4 + 3] = p[3]
 			}
 			mat.color = {1, 1, 1}
-			mat.color_map = texture_add(textures, pixels, pw, 1)
+			mat.color_map = texture_stage_pixels(images, pixels, pw, 1)
 		}
 	}
 
@@ -724,6 +744,6 @@ obj_build_primitive :: proc(
 		out_indices[ci] = u32(ci)
 	}
 
-	geo_id = geometry_add(geos, out_verts, out_indices)
+	geo_id = geometry_stage_add(meshes, out_verts, out_indices)
 	return geo_id, mat
 }

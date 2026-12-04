@@ -134,7 +134,7 @@ Usd_Layer :: struct {
 	budget:     Budget,
 	arena:      ^virtual.Arena,
 	// Compressed integers unpacked, kept warm from one array to the next
-	// (in the caller's allocator, not the arena).
+	// (in the arena).
 	unpacked:   [dynamic]u8,
 }
 
@@ -177,7 +177,6 @@ usd_layer_destroy :: proc(l: ^Usd_Layer) {
 		virtual.arena_destroy(l.arena)
 		free(l.arena)
 	}
-	delete(l.unpacked)
 	l^ = {}
 }
 
@@ -203,8 +202,8 @@ usd_read_layer :: proc(bytes: []u8, limits: ^Limits = nil) -> (l: Usd_Layer, err
 		l.arena = nil
 		return l, .Out_Of_Memory
 	}
-	l.unpacked = make([dynamic]u8, context.allocator)
 	context.allocator = virtual.arena_allocator(l.arena)
+	l.unpacked = make([dynamic]u8, context.allocator)
 	toc := Usd_Cursor{l = &l, pos = 16}
 	toc.pos = int(min(take_u64(&toc), u64(len(bytes))))
 	sections: [Usd_Section]Usd_Cursor
@@ -270,6 +269,8 @@ Usd_Error :: enum u8 {
 	Out_Of_Memory,
 	// Past one of the `Limits`; `Model.warnings` says which.
 	Limit,
+	// The load's thread was told to stop (oplat's work.stopped()).
+	Stopped,
 }
 
 @(rodata)
@@ -284,6 +285,7 @@ USD_ERROR_TEXT := [Usd_Error]string {
 	.No_Layer            = "the USDZ has no .usdc layer",
 	.Out_Of_Memory       = "out of memory",
 	.Limit               = "too large to read (a limit was reached)",
+	.Stopped             = "the load was stopped",
 }
 
 // The path's child (or property) with element token `token` (-1: none).
@@ -500,6 +502,49 @@ usd_ints :: proc(l: ^Usd_Layer, value: u64, out: ^[dynamic]i64) -> (ok: bool) {
 
 // A float array of any precision, or an array of vectors (`components`
 // each), into `out` as f32: `components` is what the value has.
+// How many integers usd_ints would read from `value`, without reading them.
+usd_ints_count :: proc(l: ^Usd_Layer, value: u64) -> (n: int, ok: bool) {
+	rep := resolve_rep(l, value) or_return
+	#partial switch usd_rep_type(rep) {
+	case .Int, .UInt, .Int64, .UInt64:
+	case:
+		return 0, false
+	}
+	if !usd_rep_is_array(rep) {
+		return 1, true
+	}
+	if rep & 0xffff_ffff_ffff == 0 {
+		return 0, true
+	}
+	c := at(l, rep)
+	n = take_count(&c)
+	return n, !c.failed
+}
+
+// How many elements usd_floats would read from `value`, each of
+// `components` floats, without reading them.
+usd_floats_count :: proc(l: ^Usd_Layer, value: u64) -> (components, n: int, ok: bool) {
+	rep := resolve_rep(l, value) or_return
+	if !usd_rep_is_array(rep) {
+		return 0, 0, false
+	}
+	#partial switch t := usd_rep_type(rep); t {
+	case .Half, .Float, .Double:
+		components = 1
+	case:
+		components, _ = vector_shape(t)
+	}
+	if components == 0 {
+		return 0, 0, false
+	}
+	if rep & 0xffff_ffff_ffff == 0 {
+		return components, 0, true
+	}
+	c := at(l, rep)
+	n = take_count(&c)
+	return components, n, !c.failed && n <= max(int) / components
+}
+
 usd_floats :: proc(l: ^Usd_Layer, value: u64, out: ^[dynamic]f32) -> (components: int, ok: bool) {
 	clear(out)
 	rep := resolve_rep(l, value) or_return

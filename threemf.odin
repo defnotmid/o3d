@@ -7,6 +7,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:encoding/xml"
+import work "deps:oplat/work"
 
 // 3MF (3D Manufacturing Format) import: reads `.3mf` ZIP archives (`3D/3dmodel.model`
 // and any production-extension sub-model `.model` parts) into the same flat
@@ -48,6 +49,8 @@ Threemf_Error :: enum u8 {
 	Unsupported_Extension,
 	// Past a limit (`Limits`); `Model.warnings` says which.
 	Limit,
+	// The load's thread was told to stop (oplat's work.stopped()).
+	Stopped,
 }
 
 @(rodata)
@@ -65,6 +68,7 @@ THREEMF_ERROR_TEXT := [Threemf_Error]string {
 	.Out_Of_Memory         = "out of memory",
 	.Unsupported_Extension = "requires an unsupported 3MF extension",
 	.Limit                 = "too large to read (a limit was reached)",
+	.Stopped               = "the load was stopped",
 }
 
 @(private = "file", rodata)
@@ -94,11 +98,11 @@ threemf_load :: proc(path: string, geos: ^Geometries, textures: ^Textures = nil,
 	if !os.exists(path) {
 		return {}, .File_Not_Found
 	}
-	data, read_err := os.read_entire_file(path, context.allocator)
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	data, read_err := os.read_entire_file(path, context.temp_allocator)
 	if read_err != nil {
 		return {}, .Io
 	}
-	defer delete(data)
 	return threemf_parse(data, geos, textures, limits)
 }
 
@@ -130,8 +134,9 @@ threemf_parse :: proc(archive: []u8, geos: ^Geometries, textures: ^Textures = ni
 		return {}, .Missing_Model
 	}
 
-	b.geos = geos
-	b.textures = textures
+	// The model's images and meshes, added to the tables once all are known.
+	b.meshes = geometry_stage(geos)
+	b.images = texture_stage(textures)
 	b.model = &m
 	budget_init(&b.budget, limits)
 
@@ -154,6 +159,12 @@ threemf_parse :: proc(archive: []u8, geos: ^Geometries, textures: ^Textures = ni
 		budget_warn(&b.budget, &cut.warnings)
 		return cut, .Limit
 	}
+	if work.stopped() {
+		model_destroy(&m)
+		return {}, .Stopped
+	}
+	geometry_stage_publish(&b.meshes)
+	texture_stage_publish(&b.images)
 	num_nodes := len(m.nodes)
 	resize(&m.scratch.translation, num_nodes)
 	resize(&m.scratch.rotation, num_nodes)
@@ -264,8 +275,8 @@ Threemf_Part :: struct {
 @(private = "file")
 Threemf_Builder :: struct {
 	zip:         Zip_Archive,
-	geos:        ^Geometries,
-	textures:    ^Textures,
+	meshes:      Geometry_Stage,
+	images:      Texture_Stage,
 	model:       ^Model,
 	budget:      Budget,
 	root_meters: f32,
@@ -641,9 +652,9 @@ threemf_parse_resources :: proc(b: ^Threemf_Builder, part_idx: int, doc: ^xml.Do
 			tid := parse_u32_attr(el, "id") or_continue
 			path, has_path := xml_attr(el, "path")
 			tex_id: Texture_Id
-			if has_path && b.textures != nil {
+			if has_path {
 				if img_bytes, ok := zip_read(&b.zip, path); ok && len(img_bytes) > 0 {
-					tex_id, _ = texture_decode(b.textures, img_bytes)
+					tex_id = texture_stage_decode(&b.images, img_bytes)
 				}
 			}
 			append(&b.tex2ds, Threemf_Tex2D{id = tid, tex = tex_id})
@@ -772,6 +783,9 @@ threemf_parse_resources :: proc(b: ^Threemf_Builder, part_idx: int, doc: ^xml.Do
 	built_objs := make([dynamic]Threemf_Object, 0, len(obj_els), context.temp_allocator)
 	unit_scale := b.parts[part_idx].unit_scale
 	for obj_el_id in obj_els {
+		if work.stopped() {
+			return .Stopped
+		}
 		el := doc.elements[obj_el_id]
 		oid := parse_u32_attr(el, "id") or_continue
 		if obj_type, has_type := xml_attr(el, "type"); has_type {
@@ -1079,7 +1093,7 @@ threemf_build_mesh :: proc(
 				indices[base + k] = u32(base + k)
 			}
 		}
-		geo_id := geometry_add(b.geos, verts, indices)
+		geo_id := geometry_stage_add(&b.meshes, verts, indices)
 		append(&b.model.primitives, Model_Primitive {
 			geometry = geo_id,
 			material    = run[0].material,

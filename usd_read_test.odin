@@ -2,6 +2,7 @@ package o3d
 
 import "core:math/linalg"
 import "core:testing"
+import work "deps:oplat/work"
 
 // testdata/usd_parts.usdz: tools/usd_fixture/make.py says what it holds.
 @(private = "file")
@@ -200,4 +201,89 @@ test_usd_model_bounds :: proc(t: ^testing.T) {
 	lo, hi, ok := model_bounds(&m, &geos)
 	testing.expect(t, ok, "it has geometry")
 	testing.expectf(t, linalg.length(lo - Vec3{0, 0, -0.51}) < 1e-5 && linalg.length(hi - Vec3{0.1, 0, 0}) < 1e-5, "box %v .. %v", lo, hi)
+}
+
+// A load counts what it adds before it adds it: the tables it fills grow
+// once, to just that, so a caller's arena holds no outgrown copy of them.
+@(test)
+test_load_grows_tables_once :: proc(t: ^testing.T) {
+	exact :: proc(t: ^testing.T, geos: ^Geometries, textures: ^Textures, what: string) {
+		testing.expectf(t, len(geos.vertices) > 0 && cap(geos.vertices) == len(geos.vertices), "%s: vertices %d of %d", what, len(geos.vertices), cap(geos.vertices))
+		testing.expectf(t, len(geos.indices) > 0 && cap(geos.indices) == len(geos.indices), "%s: indices %d of %d", what, len(geos.indices), cap(geos.indices))
+		testing.expectf(t, cap(textures.texels) == len(textures.texels), "%s: texels %d of %d", what, len(textures.texels), cap(textures.texels))
+		testing.expectf(t, cap(textures.list) == len(textures.list), "%s: textures %d of %d", what, len(textures.list), cap(textures.list))
+	}
+	{
+		geos: Geometries
+		defer geometries_destroy(&geos)
+		textures: Textures
+		defer textures_destroy(&textures)
+		m, err := usd_parse(USD_PARTS, &geos, &textures)
+		defer model_destroy(&m)
+		testing.expect_value(t, err, Usd_Error.None)
+		testing.expect(t, len(textures.list) > 0, "the USD has textures")
+		exact(t, &geos, &textures, "USD")
+	}
+	{
+		geos: Geometries
+		defer geometries_destroy(&geos)
+		textures: Textures
+		defer textures_destroy(&textures)
+		m, err := obj_parse(transmute([]u8)string(OBJ_QUADS), &geos, &textures)
+		defer model_destroy(&m)
+		testing.expect_value(t, err, Obj_Error.None)
+		testing.expect_value(t, len(geos.list), 2)
+		exact(t, &geos, &textures, "OBJ")
+	}
+}
+
+// Two groups, the second with vertex colours (a palette texture).
+@(private = "file")
+OBJ_QUADS :: `v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+v 0 0 1 1 0 0
+v 1 0 1 0 1 0
+v 1 1 1 0 0 1
+o a
+f 1 2 3 4
+o b
+f 5 6 7
+`
+
+// A load told to stop (work.stopped()) returns Stopped, not a model with
+// the rest missing, and leaves the tables as it found them.
+@(test)
+test_load_stopped :: proc(t: ^testing.T) {
+	Load :: struct {
+		geos:     Geometries,
+		textures: Textures,
+		usd:      Usd_Error,
+		obj:      Obj_Error,
+		gltf:     Gltf_Error,
+		left:     int,
+	}
+	load: Load
+	defer geometries_destroy(&load.geos)
+	defer textures_destroy(&load.textures)
+	// The tables hold something already: a stopped load leaves it alone.
+	quad := geometry_add(&load.geos, {{position = {0, 0, 0}}, {position = {1, 0, 0}}, {position = {0, 1, 0}}}, {0, 1, 2})
+	testing.expect(t, quad != 0)
+	stop := true
+	work.run_lanes(1, proc(data: rawptr) {
+		load := (^Load)(data)
+		m: Model
+		m, load.usd = usd_parse(USD_PARTS, &load.geos, &load.textures)
+		model_destroy(&m)
+		m, load.obj = obj_parse(transmute([]u8)string(OBJ_QUADS), &load.geos, &load.textures)
+		model_destroy(&m)
+		m, load.gltf = gltf_parse(transmute([]u8)string(`{"asset": {"version": "2.0"}}`), &load.geos, &load.textures)
+		model_destroy(&m)
+		load.left = len(load.geos.vertices) + len(load.geos.indices) + len(load.geos.list) + len(load.textures.list) + len(load.textures.texels)
+	}, &load, &stop)
+	testing.expect_value(t, load.usd, Usd_Error.Stopped)
+	testing.expect_value(t, load.obj, Obj_Error.Stopped)
+	testing.expect_value(t, load.gltf, Gltf_Error.Stopped)
+	testing.expect_value(t, load.left, 3 + 3 + 1)
 }

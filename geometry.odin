@@ -313,6 +313,15 @@ geometry_add :: proc(g: ^Geometries, vertices: []Vertex, indices: []u32, skin: [
 @(private)
 geometry_list :: proc(g: ^Geometries, geo: Geometry) -> Geometry_Id {
 	generation_take(&g.generation)
+	append(&g.list, Geometry{})
+	geometry_set(g, Geometry_Id(len(g.list)), geo)
+	return Geometry_Id(len(g.list))
+}
+
+// Sets a listed geometry to `geo`, whose vertices and indices are in place
+// in `g`'s tables, with its radius and box from its vertices.
+@(private)
+geometry_set :: proc(g: ^Geometries, id: Geometry_Id, geo: Geometry) {
 	geo := geo
 	vertices := g.vertices[geo.first_vertex:][:geo.vertex_count]
 	if len(vertices) > 0 {
@@ -322,8 +331,74 @@ geometry_list :: proc(g: ^Geometries, geo: Geometry) -> Geometry_Id {
 		geo.radius = max(geo.radius, linalg.length(v.position))
 		geo.box_min, geo.box_max = linalg.min(geo.box_min, v.position), linalg.max(geo.box_max, v.position)
 	}
-	append(&g.list, geo)
-	return Geometry_Id(len(g.list))
+	g.list[id - 1] = geo
+}
+
+// How much the tables a load adds meshes to hold: where it began, for a
+// load that stops part way to leave them as it found them.
+@(private)
+Geometry_Mark :: struct {
+	vertices, skin_vertices, morph_deltas, indices, list: int,
+}
+
+@(private)
+geometry_mark :: proc "contextless" (g: ^Geometries) -> Geometry_Mark {
+	return {len(g.vertices), len(g.skin_vertices), len(g.morph_deltas), len(g.indices), len(g.list)}
+}
+
+@(private)
+geometry_rewind :: proc(g: ^Geometries, m: Geometry_Mark) {
+	non_zero_resize(&g.vertices, m.vertices)
+	non_zero_resize(&g.skin_vertices, m.skin_vertices)
+	non_zero_resize(&g.morph_deltas, m.morph_deltas)
+	non_zero_resize(&g.indices, m.indices)
+	non_zero_resize(&g.list, m.list)
+}
+
+// The meshes of one load, as Texture_Stage holds its images: a loader
+// that builds each mesh in temporary memory lists it here, and adds them
+// to the tables together (geometry_stage_publish), which then grow once.
+// A mesh has its id from the start; nothing else may add to the tables
+// until the stage is published, and a load that fails publishes nothing.
+@(private)
+Geometry_Stage :: struct {
+	g:      ^Geometries,
+	meshes: [dynamic]Staged_Mesh, // context.temp_allocator's
+}
+
+@(private)
+Staged_Mesh :: struct {
+	vertices: []Vertex,
+	indices:  []u32,
+}
+
+@(private)
+geometry_stage :: proc(g: ^Geometries) -> Geometry_Stage {
+	return {g = g, meshes = make([dynamic]Staged_Mesh, context.temp_allocator)}
+}
+
+// Stages a triangle mesh (as geometry_add), whose slices must stay until
+// the stage is published.
+@(private)
+geometry_stage_add :: proc(s: ^Geometry_Stage, vertices: []Vertex, indices: []u32) -> Geometry_Id {
+	append(&s.meshes, Staged_Mesh{vertices, indices})
+	return Geometry_Id(len(s.g.list) + len(s.meshes))
+}
+
+@(private)
+geometry_stage_publish :: proc(s: ^Geometry_Stage) {
+	vertices, indices: int
+	for m in s.meshes {
+		vertices += len(m.vertices)
+		indices += len(m.indices)
+	}
+	table_reserve(&s.g.vertices, vertices)
+	table_reserve(&s.g.indices, indices)
+	table_reserve(&s.g.list, len(s.meshes))
+	for m in s.meshes {
+		geometry_add(s.g, m.vertices, m.indices)
+	}
+	clear(&s.meshes)
 }
 
 // LineSegments geometry from pairs of endpoints `(positions[2*i], positions[2*i+1])`.

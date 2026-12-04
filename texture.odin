@@ -1,5 +1,6 @@
 package o3d
 
+import "base:runtime"
 import "core:math/linalg"
 import "core:mem"
 import "core:os"
@@ -145,7 +146,16 @@ texture_grow :: proc(table: ^[dynamic]$T, width, height: int) -> Texture {
 		height      = u32(height),
 		first_texel = u32(len(table)),
 	}
-	mw, mh := u32(width), u32(height)
+	texture_levels(&tex)
+	table_grow_non_zero(table, int(tex.first_texel + tex.texel_count))
+	return tex
+}
+
+// A texture's levels from its size and first texel: how many, where each
+// starts, and the texels of them all.
+@(private)
+texture_levels :: proc "contextless" (tex: ^Texture) {
+	mw, mh := tex.width, tex.height
 	total: u32
 	for l in 0 ..< u32(MAX_MIPS) {
 		tex.mips[l] = tex.first_texel + total
@@ -157,8 +167,6 @@ texture_grow :: proc(table: ^[dynamic]$T, width, height: int) -> Texture {
 		mw, mh = max(mw >> 1, 1), max(mh >> 1, 1)
 	}
 	tex.texel_count = total
-	table_grow_non_zero(table, int(tex.first_texel + total))
-	return tex
 }
 
 // Downsamples level 0 of a grown texture into its mip chain and lists it.
@@ -198,17 +206,18 @@ texture_add_external :: proc(t: ^Textures, width, height: int) -> Texture_Id {
 // decodes as one lane of one (work.lane_alone).
 texture_decode :: proc(t: ^Textures, data: []u8) -> (Texture_Id, bool) {
 	work.lane_alone()
+	// The decoders' scratch is temporary: `t` gets the texels alone.
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	info, err := image.info(data)
 	if err != .None || info.width <= 0 || info.height <= 0 {
 		return 0, false
 	}
 	if info.format == .HDR {
 		n := info.width * info.height
-		floats, aerr := make([]f32, n * 4)
+		floats, aerr := scratch_slice(f32, n * 4)
 		if aerr != nil {
 			return 0, false
 		}
-		defer delete(floats)
 		tex := texture_grow(&t.hdr_texels, info.width, info.height)
 		tex.hdr = true
 		if image.decode_float_into(data, floats) != .None {
@@ -220,7 +229,7 @@ texture_decode :: proc(t: ^Textures, data: []u8) -> (Texture_Id, bool) {
 	}
 	// Straight into level 0 of the texel table.
 	tex := texture_grow(&t.texels, info.width, info.height)
-	if image.decode_into(data, mem.slice_to_bytes(t.texels[tex.first_texel:][:info.width * info.height])) != .None {
+	if image.decode_into(data, mem.slice_to_bytes(t.texels[tex.first_texel:][:info.width * info.height]), context.temp_allocator) != .None {
 		resize(&t.texels, int(tex.first_texel))
 		return 0, false
 	}
@@ -238,14 +247,146 @@ texture_pixels :: proc(data: []u8) -> int {
 	return info.width * info.height
 }
 
+// The texels an image in memory takes of the tables with its mipmaps (of
+// `texels`, or of `hdr_texels` for an HDR image; 0: not an image
+// texture_decode reads), for a load that knows its images before it
+// decodes any to grow the tables once (table_reserve).
+@(private)
+texture_room :: proc(data: []u8) -> (texels, hdr_texels: int) {
+	info, err := image.info(data)
+	if err != .None || info.width <= 0 || info.height <= 0 {
+		return
+	}
+	tex := Texture{width = u32(info.width), height = u32(info.height)}
+	texture_levels(&tex)
+	if info.format == .HDR {
+		return 0, int(tex.texel_count)
+	}
+	return int(tex.texel_count), 0
+}
+
 // Loads an image file from disk into `t`.
 texture_load :: proc(t: ^Textures, path: string) -> (Texture_Id, bool) {
-	data, err := os.read_entire_file(path, context.allocator)
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil {
 		return 0, false
 	}
-	defer delete(data)
 	return texture_decode(t, data)
+}
+
+// `n` values of temporary memory, not zeroed: for the caller to write.
+@(private)
+scratch_slice :: proc($T: typeid, n: int) -> ([]T, runtime.Allocator_Error) {
+	bytes, err := mem.alloc_bytes_non_zeroed(n * size_of(T), align_of(T), context.temp_allocator)
+	return ([^]T)(raw_data(bytes))[:n if err == nil else 0], err
+}
+
+// The images of one load. A model loader decodes each image where it
+// finds it, into temporary memory, and adds them to the table together
+// when it has them all (texture_stage_publish): the table then grows once,
+// to what they and their mipmaps take, where a table grown image by image
+// leaves a copy behind each time it moves (in an arena, for good). An
+// image has its id from the start; nothing else may add to the table
+// until the stage is published, and a load that fails publishes nothing.
+@(private)
+Texture_Stage :: struct {
+	t:      ^Textures,
+	images: [dynamic]Staged_Image, // context.temp_allocator's
+}
+
+// RGBA8 `pixels`, or an HDR image's `floats`: temporary memory.
+@(private)
+Staged_Image :: struct {
+	width, height: int,
+	pixels:        []u8,
+	floats:        []f32,
+}
+
+// A stage for `t` (nil: no textures are read, and every id is 0).
+@(private)
+texture_stage :: proc(t: ^Textures) -> Texture_Stage {
+	return {t = t, images = make([dynamic]Staged_Image, context.temp_allocator)}
+}
+
+// Decodes an image in memory (as texture_decode); 0: not one it reads.
+@(private)
+texture_stage_decode :: proc(s: ^Texture_Stage, data: []u8) -> Texture_Id {
+	if s.t == nil {
+		return 0
+	}
+	work.lane_alone()
+	info, err := image.info(data)
+	if err != .None || info.width <= 0 || info.height <= 0 {
+		return 0
+	}
+	n := info.width * info.height
+	im := Staged_Image{width = info.width, height = info.height}
+	if info.format == .HDR {
+		floats, aerr := scratch_slice(f32, n * 4)
+		if aerr != nil || image.decode_float_into(data, floats) != .None {
+			return 0
+		}
+		im.floats = floats
+	} else {
+		pixels, aerr := scratch_slice(u8, n * 4)
+		if aerr != nil || image.decode_into(data, pixels, context.temp_allocator) != .None {
+			return 0
+		}
+		im.pixels = pixels
+	}
+	append(&s.images, im)
+	return Texture_Id(len(s.t.list) + len(s.images))
+}
+
+// Stages RGBA8 `pixels` (as texture_add), which must stay until the stage
+// is published.
+@(private)
+texture_stage_pixels :: proc(s: ^Texture_Stage, pixels: []u8, width, height: int) -> Texture_Id {
+	if s.t == nil || width <= 0 || height <= 0 || len(pixels) < width * height * 4 {
+		return 0
+	}
+	append(&s.images, Staged_Image{width = width, height = height, pixels = pixels})
+	return Texture_Id(len(s.t.list) + len(s.images))
+}
+
+// The staged image with `id` (false: not one of this stage's).
+@(private)
+texture_stage_get :: proc(s: ^Texture_Stage, id: Texture_Id) -> (im: Staged_Image, ok: bool) {
+	if s.t == nil || int(id) <= len(s.t.list) || int(id) > len(s.t.list) + len(s.images) {
+		return {}, false
+	}
+	return s.images[int(id) - len(s.t.list) - 1], true
+}
+
+// Adds the staged images to the table, each with the id it was given, and
+// empties the stage.
+@(private)
+texture_stage_publish :: proc(s: ^Texture_Stage) {
+	if s.t == nil || len(s.images) == 0 {
+		return
+	}
+	texels, hdr_texels: int
+	for im in s.images {
+		tex := Texture{width = u32(im.width), height = u32(im.height)}
+		texture_levels(&tex)
+		if im.floats != nil {
+			hdr_texels += int(tex.texel_count)
+		} else {
+			texels += int(tex.texel_count)
+		}
+	}
+	table_reserve(&s.t.texels, texels)
+	table_reserve(&s.t.hdr_texels, hdr_texels)
+	table_reserve(&s.t.list, len(s.images))
+	for im in s.images {
+		if im.floats != nil {
+			texture_add_hdr(s.t, im.floats, im.width, im.height)
+		} else {
+			texture_add(s.t, im.pixels, im.width, im.height)
+		}
+	}
+	clear(&s.images)
 }
 
 // 2x2 box downsample for mipmap generation, clamping at odd edges.

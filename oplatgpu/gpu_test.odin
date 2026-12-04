@@ -949,12 +949,12 @@ test_no_leak_after_100_renders :: proc(t: ^testing.T) {
 	}
 }
 
-// A smoke test: growing `g.upload_slab` back to back must wait on
-// `g.upload_rec`'s last point before restarting it. The first upload can finish
-// during prepare's CPU work, so this shows the wait only when validation catches
-// a restart of an upload still in flight.
+// Each upload has a staging slab of its own, retired when it is submitted
+// and freed once its copies are done: none is kept between uploads, and
+// two uploads back to back (the second begun once the first is done, as
+// upload_begin waits) each stage their own bytes.
 @(test)
-test_upload_slab_grow_while_in_flight :: proc(t: ^testing.T) {
+test_upload_slab_per_upload :: proc(t: ^testing.T) {
 	g: GPU
 	if !test_gpu(t, &g) {
 		return
@@ -987,13 +987,13 @@ test_upload_slab_grow_while_in_flight :: proc(t: ^testing.T) {
 	scene.draws.material[0].color_map = ids[0]
 	testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, 160, 120, &tables[0]), o3d.Error.None)
 	pt0 := g.upload_rec.point
-	cap0 := g.upload_capacity
 	testing.expect(t, pt0 != 0, "expected an upload point after the first texture upload")
+	testing.expect(t, g.upload_slab == 0, "the first upload's staging slab is retired at its submit")
 
 	scene.draws.material[0].color_map = ids[1]
 	testing.expect_value(t, prepare(&g, &job, &scene, &geos, nil, 160, 120, &tables[1]), o3d.Error.None)
-	testing.expect(t, g.upload_capacity > cap0, "expected upload_slab capacity to grow on 1024x1024 table")
-	testing.expect(t, gpu.done(g.device, pt0), "the previous upload must be done after growing upload_slab")
+	testing.expect(t, g.upload_slab == 0, "the second upload's staging slab is retired at its submit")
+	testing.expect(t, gpu.done(g.device, pt0), "the previous upload must be done before the recorder begins again")
 
 	out := target(&g, 160, 120)
 	defer {
