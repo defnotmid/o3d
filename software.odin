@@ -94,8 +94,10 @@ Software :: struct {
 	// Per chunk and band (chunk * bands + band): the chunk's triangles in
 	// the band, then where it lists them in band_tris.
 	chunk_bands:   [dynamic]int,
-	// Band b's triangles are band_tris[band_start[b]:band_start[b + 1]].
+	// Band b's triangles are band_tris[band_start[b]:band_start[b + 1]];
+	// band_at is sum_bands's place in each band as it walks the chunks.
 	band_start:    [dynamic]int,
+	band_at:       [dynamic]int,
 	band_tris:     [dynamic]Tri_Ref,
 	// One per lane of the caller's lanes (work.lane_here).
 	workers:       [dynamic]Worker,
@@ -197,6 +199,7 @@ software_destroy :: proc(s: ^Software) {
 	delete(s.chunks)
 	delete(s.chunk_bands)
 	delete(s.band_start)
+	delete(s.band_at)
 	delete(s.band_tris)
 	for &w in s.workers {
 		worker_destroy(&w)
@@ -1000,21 +1003,32 @@ transform_chunk :: proc(data: rawptr, ci, wi: int) {
 }
 
 // Between the phases: each band's start, and where in it each chunk lists
-// its triangles (chunks in drawing order).
+// its triangles (chunks in drawing order). Two sweeps of the counts chunk
+// after chunk, as the table lies: the bands' totals, then each chunk's
+// place in each band, the chunks before it ahead of it.
 @(private = "file")
 sum_bands :: proc(s: ^Software, bands: int) {
 	table_grow_non_zero(&s.band_start, bands + 1)
-	at := 0
-	for b in 0 ..< bands {
-		s.band_start[b] = at
-		for ci in 0 ..< s.chunk_count {
-			n := s.chunk_bands[ci * bands + b]
-			s.chunk_bands[ci * bands + b] = at
-			at += n
+	table_grow_non_zero(&s.band_at, bands)
+	starts := s.band_start[:bands + 1]
+	counts := s.chunk_bands[:s.chunk_count * bands]
+	slice.zero(starts)
+	for ci in 0 ..< s.chunk_count {
+		for n, b in counts[ci * bands:][:bands] {
+			starts[b + 1] += n
 		}
 	}
-	s.band_start[bands] = at
-	table_grow_non_zero(&s.band_tris, at)
+	for b in 0 ..< bands {
+		starts[b + 1] += starts[b]
+	}
+	at := s.band_at[:bands]
+	copy(at, starts)
+	for ci in 0 ..< s.chunk_count {
+		for &n, b in counts[ci * bands:][:bands] {
+			n, at[b] = at[b], at[b] + n
+		}
+	}
+	table_grow_non_zero(&s.band_tris, starts[bands])
 }
 
 // Phase 2: a chunk's triangles listed in the bands they touch.
