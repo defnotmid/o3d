@@ -1,7 +1,9 @@
 package o3d
 
 import "core:math/linalg"
+import "core:slice"
 import "core:testing"
+import curves "deps:ocurves"
 import work "deps:oplat/work"
 
 // testdata/usd_parts.usdz: tools/usd_fixture/make.py says what it holds.
@@ -286,4 +288,106 @@ test_load_stopped :: proc(t: ^testing.T) {
 	testing.expect_value(t, load.obj, Obj_Error.Stopped)
 	testing.expect_value(t, load.gltf, Gltf_Error.Stopped)
 	testing.expect_value(t, load.left, 3 + 3 + 1)
+}
+
+// Two loaded models, each with tables of its own, appended to a set that
+// holds a triangle and a texture already: each merged model's primitives
+// name the same vertices, indices and maps in the destination, a source's
+// exact shape keeps its curves, and both draw the frames the sources draw.
+@(test)
+test_model_append :: proc(t: ^testing.T) {
+	geos_a, geos_b, geos: Geometries
+	textures_a, textures_b, textures: Textures
+	defer {
+		geometries_destroy(&geos_a)
+		geometries_destroy(&geos_b)
+		geometries_destroy(&geos)
+		textures_destroy(&textures_a)
+		textures_destroy(&textures_b)
+		textures_destroy(&textures)
+	}
+	a, err_a := usd_parse(USD_PARTS, &geos_a, &textures_a)
+	defer model_destroy(&a)
+	testing.expect_value(t, err_a, Usd_Error.None)
+	b, err_b := obj_parse(transmute([]u8)string(OBJ_QUADS), &geos_b, &textures_b)
+	defer model_destroy(&b)
+	testing.expect_value(t, err_b, Obj_Error.None)
+	p: curves.Contours
+	defer curves.contours_destroy(&p)
+	curves.contours_begin(&p, {-0.5, -0.5})
+	curves.contours_line(&p, {0.5, -0.5})
+	curves.contours_line(&p, {0, 0.6})
+	curves.contours_end(&p, true, false)
+	shape_b := exact_shape_geometry(&geos_b, &p)
+	testing.expect(t, shape_b != 0 && len(textures_a.list) > 0 && len(textures_b.list) > 0, "the sources have a shape and textures")
+
+	triangle := geometry_add(&geos, {{position = {0, 0, 0}}, {position = {1, 0, 0}}, {position = {0, 1, 0}}}, {0, 1, 2})
+	white := texture_add(&textures, {255, 255, 255, 255}, 1, 1)
+	testing.expect(t, triangle == 1 && white == 1, "the destination holds something")
+
+	sources := [2]Model_Source{{&a, &geos_a, &textures_a}, {&b, &geos_b, &textures_b}}
+	merged: [2]Model
+	testing.expect(t, !model_append(&geos, &textures, sources[:], merged[:1]), "one model a source")
+	testing.expect(t, !model_append(&geos_a, &textures, sources[:], merged[:]), "a source is not the destination")
+	testing.expect_value(t, len(geos.list), 1)
+	testing.expect(t, model_append(&geos, &textures, sources[:], merged[:]), "appended")
+	defer for &m in merged {
+		model_destroy(&m)
+	}
+	testing.expect_value(t, len(geos.list), 1 + len(geos_a.list) + len(geos_b.list))
+	testing.expect_value(t, len(geos.vertices), 3 + len(geos_a.vertices) + len(geos_b.vertices))
+	testing.expect_value(t, len(textures.list), 1 + len(textures_a.list) + len(textures_b.list))
+
+	SIZE :: 48
+	sw: Software
+	defer software_destroy(&sw)
+	frame :: proc(sw: ^Software, m: ^Model, geos: ^Geometries, textures: ^Textures, shape: Geometry_Id) -> []u8 {
+		scene: Scene
+		defer scene_destroy(&scene)
+		lo, hi, _ := model_bounds(m, geos)
+		mid := (lo + hi) / 2
+		reach := linalg.length(hi - lo) + 1
+		scene.camera = {position = mid + {0.3, 0.5, 1} * reach, target = mid, orthographic = true, height = reach, near = 0.1, far = 10 * reach}
+		gltf_draw(&scene, m)
+		if shape != 0 {
+			material := MATERIAL_DEFAULT
+			material.side = .Double
+			append(&scene.draws, Draw{geometry = shape, model = linalg.matrix4_translate(mid), material = material})
+		}
+		return slice.clone(software_render(sw, &scene, geos, nil, SIZE, SIZE, textures), context.temp_allocator)
+	}
+	first_geometry := [2]Geometry_Id{1, 1 + Geometry_Id(len(geos_a.list))}
+	for s, si in sources {
+		m := &merged[si]
+		testing.expect_value(t, len(m.primitives), len(s.model.primitives))
+		testing.expect_value(t, len(m.nodes), len(s.model.nodes))
+		for prim, pi in m.primitives {
+			from := s.model.primitives[pi]
+			testing.expect_value(t, prim.geometry, from.geometry + first_geometry[si])
+			vertices, indices, _ := geometry_mesh(&geos, prim.geometry)
+			from_vertices, from_indices, _ := geometry_mesh(s.geos, from.geometry)
+			testing.expectf(t, slice.equal(slice.to_bytes(vertices), slice.to_bytes(from_vertices)) && slice.equal(indices, from_indices), "model %d primitive %d: the same mesh", si, pi)
+			tex, has := texture_get(&textures, prim.material.color_map)
+			from_tex, from_has := texture_get(s.textures, from.material.color_map)
+			testing.expect_value(t, has, from_has)
+			if has && from_has {
+				testing.expect_value(t, tex.levels, from_tex.levels)
+				for l in 0 ..< tex.levels {
+					n := max(tex.width >> l, 1) * max(tex.height >> l, 1)
+					testing.expectf(t, slice.equal(textures.texels[tex.mips[l]:][:n], s.textures.texels[from_tex.mips[l]:][:n]), "model %d primitive %d: level %d", si, pi, l)
+				}
+			}
+		}
+		shape, from_shape: Geometry_Id
+		if si == 1 {
+			shape, from_shape = shape_b + first_geometry[si], shape_b
+		}
+		want := frame(&sw, s.model, s.geos, s.textures, from_shape)
+		got := frame(&sw, m, &geos, &textures, shape)
+		lit := 0
+		for px in want {
+			lit += int(px != 0)
+		}
+		testing.expectf(t, lit > 0 && slice.equal(want, got), "model %d: the frame the source draws (%d bytes lit)", si, lit)
+	}
 }

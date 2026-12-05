@@ -974,7 +974,12 @@ needs), where its shapes would draw garbage.
   caller's arena leaves the model there and nothing else. On a thread
   told to stop (`work.stopped()`, a cancelled `work.Cache` build) a load
   returns its error type's `Stopped` (`model_load`: false) with the tables
-  as it found them, and never a model with images missing. `oplatgpu`
+  as it found them, and never a model with images missing. A host that
+  keeps each loaded model with tables of its own (a cache entry an arena)
+  draws many from one set with `model_append`: it appends the sources'
+  geometry and textures to the scene's tables, each grown once for them
+  all, and gives each model's copy for those tables, with the same nodes,
+  materials and animations; the sources are only read. `oplatgpu`
   stages each upload in a buffer of its own, freed once its copies are
   done, so a large model's upload leaves no staging memory behind. Once the GPU device is lost (`gpu.lost`), `oplatgpu`'s
   prepare, record and read procs return `.Device`.
